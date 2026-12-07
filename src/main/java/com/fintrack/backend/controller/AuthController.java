@@ -18,6 +18,11 @@ public class AuthController {
     @Autowired private BCryptPasswordEncoder passwordEncoder;
     @Autowired private FinanceSeedService seedService;
 
+    @GetMapping("/ping")
+    public ResponseEntity<String> ping() {
+        return ResponseEntity.ok("ok");
+    }
+
     @GetMapping("/health")
     public ResponseEntity<?> health() {
         try {
