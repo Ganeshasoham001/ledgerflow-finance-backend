@@ -1,7 +1,10 @@
 package com.fintrack.backend;
 
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.ExcelParserService;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -69,6 +72,29 @@ class FinanceBackendApplicationTests {
         assertEquals("Lunch", wb.transactions().get(0).description());
         assertEquals("Food", wb.transactions().get(0).category());
         assertEquals(130, wb.transactions().get(0).amount().intValue());
+    }
+
+    @Test
+    void tokenServiceEnforcesSignaturesAndStrictOwnership() {
+        AuthTokenService svc = new AuthTokenService("test-secret-key", "fallback");
+        String token = svc.issueToken(1L, "Soham", "ADMIN", "chatterjeesoham6@gmail.com");
+
+        AuthTokenService.AuthenticatedUser actor = svc.verifyToken(token);
+        assertEquals("Soham", actor.name());
+        assertEquals(1L, actor.id());
+
+        // Same owner allowed
+        assertDoesNotThrow(() -> svc.assertOwner(actor, "Soham"));
+        assertDoesNotThrow(() -> svc.assertOwner(actor, "soham"));
+
+        // Different owner strictly forbidden (403)
+        ResponseStatusException forbidden = assertThrows(ResponseStatusException.class, () -> svc.assertOwner(actor, "Sairindhri"));
+        assertEquals(HttpStatus.FORBIDDEN, forbidden.getStatusCode());
+
+        // Tampered token rejected (401)
+        String tampered = token.substring(0, token.length() - 2) + "xx";
+        ResponseStatusException unauth = assertThrows(ResponseStatusException.class, () -> svc.verifyToken(tampered));
+        assertEquals(HttpStatus.UNAUTHORIZED, unauth.getStatusCode());
     }
 
     private void writeEntry(ZipOutputStream zos, String name, String xml) throws Exception {

@@ -4,7 +4,9 @@ import com.fintrack.backend.model.FinanceCategory;
 import com.fintrack.backend.repository.FinanceCategoryRepository;
 import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
 import com.fintrack.backend.repository.FinanceTransactionRepository;
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.FinanceSeedService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -15,19 +17,22 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api/categories")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", allowedHeaders = "*")
 public class CategoryController {
 
     @Autowired private FinanceCategoryRepository categoryRepo;
     @Autowired private FinanceTransactionRepository txRepo;
     @Autowired private FinanceMonthlyBudgetRepository monthlyBudgetRepo;
     @Autowired private FinanceSeedService seedService;
+    @Autowired private AuthTokenService authTokenService;
 
     @GetMapping
     public List<Map<String, Object>> listCategories(
+            HttpServletRequest request,
             @RequestParam(defaultValue = "Soham") String owner,
             @RequestParam(defaultValue = "false") boolean includeArchived) {
 
+        authTokenService.requireUser(request);
         seedService.ensureUserInitialized(owner, "Soham".equalsIgnoreCase(owner));
         List<FinanceCategory> cats = "ALL".equalsIgnoreCase(owner.trim())
             ? categoryRepo.findAllByOrderBySortOrderAscNameAsc()
@@ -54,9 +59,9 @@ public class CategoryController {
     }
 
     @PostMapping
-    public ResponseEntity<?> createCategory(@RequestBody Map<String, Object> payload) {
-        String owner = str(payload.get("ownerUsername"), "Soham");
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> createCategory(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String owner = actor.name();
         String name = str(payload.get("name"), "");
         String type = str(payload.get("type"), "EXPENSE").toUpperCase();
 
@@ -81,15 +86,16 @@ public class CategoryController {
         cat.setSortOrder(payload.containsKey("sortOrder") ? Integer.parseInt(payload.get("sortOrder").toString()) : nextOrder);
         cat.setActive(true);
 
-        FinanceCategory saved = categoryRepo.save(cat);
-        return ResponseEntity.ok(saved);
+        return ResponseEntity.ok(categoryRepo.save(cat));
     }
 
     @PutMapping("/{id}")
     @Transactional
-    public ResponseEntity<?> updateCategory(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> updateCategory(HttpServletRequest request, @PathVariable Long id, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceCategory cat = categoryRepo.findById(id).orElse(null);
         if (cat == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, cat.getOwnerUsername());
 
         String oldName = cat.getName();
         if (payload.containsKey("name")) {
@@ -115,15 +121,18 @@ public class CategoryController {
 
     @PutMapping("/reorder")
     @Transactional
-    public ResponseEntity<?> reorderCategories(@RequestBody List<Map<String, Object>> orderList) {
+    public ResponseEntity<?> reorderCategories(HttpServletRequest request, @RequestBody List<Map<String, Object>> orderList) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         for (Map<String, Object> item : orderList) {
             if (item.get("id") == null || item.get("sortOrder") == null) continue;
             Long id = Long.valueOf(item.get("id").toString());
             Integer order = Integer.valueOf(item.get("sortOrder").toString());
-            categoryRepo.findById(id).ifPresent(c -> {
-                c.setSortOrder(order);
-                categoryRepo.save(c);
-            });
+            FinanceCategory cat = categoryRepo.findById(id).orElse(null);
+            if (cat != null) {
+                authTokenService.assertOwner(actor, cat.getOwnerUsername());
+                cat.setSortOrder(order);
+                categoryRepo.save(cat);
+            }
         }
         return ResponseEntity.ok(Map.of("message", "Order saved"));
     }
@@ -131,13 +140,16 @@ public class CategoryController {
     @DeleteMapping("/{id}")
     @Transactional
     public ResponseEntity<?> deleteCategory(
+            HttpServletRequest request,
             @PathVariable Long id,
             @RequestParam(required = false) Long reassignToCategoryId,
             @RequestParam(defaultValue = "false") boolean deleteTransactions,
             @RequestParam(defaultValue = "false") boolean archiveOnly) {
 
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceCategory cat = categoryRepo.findById(id).orElse(null);
         if (cat == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, cat.getOwnerUsername());
 
         if (archiveOnly) {
             cat.setActive(false);
@@ -152,6 +164,7 @@ public class CategoryController {
                 if (target == null) {
                     return ResponseEntity.badRequest().body(Map.of("message", "Target replacement category not found"));
                 }
+                authTokenService.assertOwner(actor, target.getOwnerUsername());
                 txRepo.reassignCategory(id, target.getId(), target.getName(), target.getType());
             } else if (deleteTransactions) {
                 txRepo.deleteByCategoryId(id);

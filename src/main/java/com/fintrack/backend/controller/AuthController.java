@@ -1,5 +1,6 @@
 package com.fintrack.backend.controller;
 
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.FinanceSeedService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
@@ -17,6 +18,7 @@ public class AuthController {
     @Autowired private JdbcTemplate jdbcTemplate;
     @Autowired private BCryptPasswordEncoder passwordEncoder;
     @Autowired private FinanceSeedService seedService;
+    @Autowired private AuthTokenService authTokenService;
 
     @GetMapping("/ping")
     public ResponseEntity<String> ping() {
@@ -82,13 +84,19 @@ public class AuthController {
         }
 
         String name = user.get("name") != null ? user.get("name").toString() : "Soham";
+        String role = user.get("role") != null ? user.get("role").toString() : "USER";
+        String email = user.get("email") != null ? user.get("email").toString() : "";
+        Long id = ((Number) user.get("id")).longValue();
         seedService.ensureUserInitialized(name, "Soham".equalsIgnoreCase(name));
 
+        String token = authTokenService.issueToken(id, name, role, email);
+
         Map<String, Object> safeUser = new LinkedHashMap<>();
-        safeUser.put("id", user.get("id"));
+        safeUser.put("id", id);
         safeUser.put("name", name);
-        safeUser.put("role", user.get("role"));
-        safeUser.put("email", user.get("email"));
+        safeUser.put("role", role);
+        safeUser.put("email", email);
+        safeUser.put("token", token);
         return ResponseEntity.ok(safeUser);
     }
 }

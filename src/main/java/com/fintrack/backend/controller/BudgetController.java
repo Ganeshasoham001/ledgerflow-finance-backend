@@ -4,8 +4,10 @@ import com.fintrack.backend.model.FinanceCategory;
 import com.fintrack.backend.model.FinanceMonthlyBudget;
 import com.fintrack.backend.repository.FinanceCategoryRepository;
 import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.FinanceAnalyticsService;
 import com.fintrack.backend.service.FinanceSeedService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,28 +20,32 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api/budgets")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", allowedHeaders = "*")
 public class BudgetController {
 
     @Autowired private FinanceCategoryRepository categoryRepo;
     @Autowired private FinanceMonthlyBudgetRepository monthlyBudgetRepo;
     @Autowired private FinanceAnalyticsService analyticsService;
     @Autowired private FinanceSeedService seedService;
+    @Autowired private AuthTokenService authTokenService;
 
     @GetMapping
     public ResponseEntity<?> getMonthBudgets(
+            HttpServletRequest request,
             @RequestParam(defaultValue = "Soham") String owner,
             @RequestParam int year,
             @RequestParam int month) {
+        authTokenService.requireUser(request);
         seedService.ensureUserInitialized(owner, "Soham".equalsIgnoreCase(owner));
         return ResponseEntity.ok(analyticsService.getMonthlyAnalytics(owner, year, month));
     }
 
     @PutMapping("/monthly")
     @Transactional
-    public ResponseEntity<?> upsertMonthlyBudget(@RequestBody Map<String, Object> payload) {
-        String owner = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> upsertMonthlyBudget(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String owner = actor.name();
+
         Long categoryId = Long.valueOf(payload.get("categoryId").toString());
         int year = Integer.parseInt(payload.get("year").toString());
         int month = Integer.parseInt(payload.get("month").toString());
@@ -48,6 +54,7 @@ public class BudgetController {
 
         FinanceCategory cat = categoryRepo.findById(categoryId).orElse(null);
         if (cat == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, cat.getOwnerUsername());
 
         FinanceMonthlyBudget mb = monthlyBudgetRepo
             .findByOwnerUsernameAndCategoryIdAndBudgetYearAndBudgetMonth(owner, categoryId, year, month)
@@ -71,9 +78,10 @@ public class BudgetController {
 
     @PutMapping("/monthly/batch")
     @Transactional
-    public ResponseEntity<?> batchUpsertMonthlyBudgets(@RequestBody Map<String, Object> payload) {
-        String owner = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> batchUpsertMonthlyBudgets(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String owner = actor.name();
+
         int year = Integer.parseInt(payload.get("year").toString());
         int month = Integer.parseInt(payload.get("month").toString());
         @SuppressWarnings("unchecked")
@@ -83,6 +91,10 @@ public class BudgetController {
 
         for (Map<String, Object> item : items) {
             Long catId = Long.valueOf(item.get("categoryId").toString());
+            FinanceCategory cat = categoryRepo.findById(catId).orElse(null);
+            if (cat == null) continue;
+            authTokenService.assertOwner(actor, cat.getOwnerUsername());
+
             BigDecimal amount = new BigDecimal(item.get("budgetAmount").toString().trim());
             FinanceMonthlyBudget mb = monthlyBudgetRepo
                 .findByOwnerUsernameAndCategoryIdAndBudgetYearAndBudgetMonth(owner, catId, year, month)
@@ -100,9 +112,10 @@ public class BudgetController {
 
     @PostMapping("/copy-previous")
     @Transactional
-    public ResponseEntity<?> copyFromPreviousMonth(@RequestBody Map<String, Object> payload) {
-        String owner = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> copyFromPreviousMonth(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String owner = actor.name();
+
         int year = Integer.parseInt(payload.get("year").toString());
         int month = Integer.parseInt(payload.get("month").toString());
 

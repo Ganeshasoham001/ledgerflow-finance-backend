@@ -2,7 +2,9 @@ package com.fintrack.backend.controller;
 
 import com.fintrack.backend.model.*;
 import com.fintrack.backend.repository.*;
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.FinanceSeedService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,7 +18,7 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", allowedHeaders = "*")
 public class PlanningController {
 
     @Autowired private FinanceRecurringRuleRepository recurringRepo;
@@ -25,10 +27,12 @@ public class PlanningController {
     @Autowired private FinanceCategoryRepository categoryRepo;
     @Autowired private FinanceTransactionRepository txRepo;
     @Autowired private FinanceSeedService seedService;
+    @Autowired private AuthTokenService authTokenService;
 
     // --- Recurring Bills & Rules ---
     @GetMapping("/recurring")
-    public List<FinanceRecurringRule> listRecurring(@RequestParam(defaultValue = "Soham") String owner) {
+    public List<FinanceRecurringRule> listRecurring(HttpServletRequest request, @RequestParam(defaultValue = "Soham") String owner) {
+        authTokenService.requireUser(request);
         seedService.ensureUserInitialized(owner, "Soham".equalsIgnoreCase(owner));
         return "ALL".equalsIgnoreCase(owner.trim())
             ? recurringRepo.findAllByOrderByDayOfMonthAscIdAsc()
@@ -36,9 +40,10 @@ public class PlanningController {
     }
 
     @PostMapping("/recurring")
-    public ResponseEntity<?> createRecurring(@RequestBody Map<String, Object> payload) {
-        String owner = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> createRecurring(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String owner = actor.name();
+
         FinanceRecurringRule rule = new FinanceRecurringRule();
         rule.setOwnerUsername(owner);
         rule.setDescription(payload.get("description").toString().trim());
@@ -51,6 +56,7 @@ public class PlanningController {
         if (payload.get("categoryId") != null) {
             Long catId = Long.valueOf(payload.get("categoryId").toString());
             categoryRepo.findById(catId).ifPresent(c -> {
+                authTokenService.assertOwner(actor, c.getOwnerUsername());
                 rule.setCategoryId(c.getId());
                 rule.setCategoryName(c.getName());
             });
@@ -62,24 +68,30 @@ public class PlanningController {
     }
 
     @DeleteMapping("/recurring/{id}")
-    public ResponseEntity<?> deleteRecurring(@PathVariable Long id) {
-        if (!recurringRepo.existsById(id)) return ResponseEntity.notFound().build();
+    public ResponseEntity<?> deleteRecurring(HttpServletRequest request, @PathVariable Long id) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        FinanceRecurringRule rule = recurringRepo.findById(id).orElse(null);
+        if (rule == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, rule.getOwnerUsername());
+
         recurringRepo.deleteById(id);
         return ResponseEntity.ok(Map.of("message", "Recurring rule deleted"));
     }
 
     @PostMapping("/recurring/{id}/post")
     @Transactional
-    public ResponseEntity<?> postRecurringForMonth(@PathVariable Long id, @RequestParam int year, @RequestParam int month) {
+    public ResponseEntity<?> postRecurringForMonth(HttpServletRequest request, @PathVariable Long id, @RequestParam int year, @RequestParam int month) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceRecurringRule rule = recurringRepo.findById(id).orElse(null);
         if (rule == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, rule.getOwnerUsername());
 
         YearMonth ym = YearMonth.of(year, month);
         int safeDay = Math.min(rule.getDayOfMonth() != null ? rule.getDayOfMonth() : 1, ym.lengthOfMonth());
         LocalDate txDate = ym.atDay(safeDay);
 
         FinanceTransaction tx = new FinanceTransaction();
-        tx.setOwnerUsername(rule.getOwnerUsername());
+        tx.setOwnerUsername(actor.name());
         tx.setTxDate(txDate);
         tx.setDescription(rule.getDescription());
         tx.setCategoryId(rule.getCategoryId());
@@ -99,7 +111,8 @@ public class PlanningController {
 
     // --- Savings Goals ---
     @GetMapping("/goals")
-    public List<FinanceGoal> listGoals(@RequestParam(defaultValue = "Soham") String owner) {
+    public List<FinanceGoal> listGoals(HttpServletRequest request, @RequestParam(defaultValue = "Soham") String owner) {
+        authTokenService.requireUser(request);
         seedService.ensureUserInitialized(owner, "Soham".equalsIgnoreCase(owner));
         return "ALL".equalsIgnoreCase(owner.trim())
             ? goalRepo.findAllByOrderByCompletedAscTargetDateAscIdDesc()
@@ -107,11 +120,10 @@ public class PlanningController {
     }
 
     @PostMapping("/goals")
-    public ResponseEntity<?> createGoal(@RequestBody Map<String, Object> payload) {
-        String owner = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(owner)) owner = "Soham";
+    public ResponseEntity<?> createGoal(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceGoal g = new FinanceGoal();
-        g.setOwnerUsername(owner);
+        g.setOwnerUsername(actor.name());
         g.setTitle(payload.get("title").toString().trim());
         g.setEmoji(payload.getOrDefault("emoji", "🎯").toString());
         g.setColor(payload.getOrDefault("color", "#0F766E").toString());
@@ -127,9 +139,11 @@ public class PlanningController {
 
     @PostMapping("/goals/{id}/contribute")
     @Transactional
-    public ResponseEntity<?> contributeToGoal(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> contributeToGoal(HttpServletRequest request, @PathVariable Long id, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceGoal g = goalRepo.findById(id).orElse(null);
         if (g == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, g.getOwnerUsername());
 
         BigDecimal add = new BigDecimal(payload.get("amount").toString().trim());
         g.setSavedAmount(g.getSavedAmount().add(add));
@@ -141,7 +155,7 @@ public class PlanningController {
         if (Boolean.TRUE.equals(payload.get("recordTransaction"))) {
             FinanceCategory savCat = categoryRepo.findByOwnerUsernameAndNameIgnoreCase(g.getOwnerUsername(), "Savings & Investments").orElse(null);
             FinanceTransaction tx = new FinanceTransaction();
-            tx.setOwnerUsername(g.getOwnerUsername());
+            tx.setOwnerUsername(actor.name());
             tx.setTxDate(payload.get("date") != null ? LocalDate.parse(payload.get("date").toString()) : LocalDate.now());
             tx.setDescription("Goal contribution: " + g.getTitle());
             tx.setCategoryId(savCat != null ? savCat.getId() : null);
@@ -157,24 +171,29 @@ public class PlanningController {
     }
 
     @DeleteMapping("/goals/{id}")
-    public ResponseEntity<?> deleteGoal(@PathVariable Long id) {
-        if (!goalRepo.existsById(id)) return ResponseEntity.notFound().build();
+    public ResponseEntity<?> deleteGoal(HttpServletRequest request, @PathVariable Long id) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        FinanceGoal g = goalRepo.findById(id).orElse(null);
+        if (g == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, g.getOwnerUsername());
+
         goalRepo.deleteById(id);
         return ResponseEntity.ok(Map.of("message", "Goal deleted"));
     }
 
     // --- Settings ---
     @GetMapping("/settings")
-    public FinanceUserSettings getSettings(@RequestParam(defaultValue = "Soham") String owner) {
-        String target = "ALL".equalsIgnoreCase(owner.trim()) ? "Soham" : owner.trim();
+    public FinanceUserSettings getSettings(HttpServletRequest request, @RequestParam(defaultValue = "Soham") String owner) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String target = "ALL".equalsIgnoreCase(owner.trim()) ? actor.name() : owner.trim();
         seedService.ensureUserInitialized(target, "Soham".equalsIgnoreCase(target));
         return settingsRepo.findByOwnerUsernameIgnoreCase(target).orElseThrow();
     }
 
     @PutMapping("/settings")
-    public FinanceUserSettings updateSettings(@RequestBody Map<String, Object> payload) {
-        String target = payload.getOrDefault("ownerUsername", "Soham").toString().trim();
-        if ("ALL".equalsIgnoreCase(target)) target = "Soham";
+    public FinanceUserSettings updateSettings(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        String target = actor.name();
         FinanceUserSettings s = settingsRepo.findByOwnerUsernameIgnoreCase(target).orElseGet(FinanceUserSettings::new);
         s.setOwnerUsername(target);
         if (payload.get("currencySymbol") != null) s.setCurrencySymbol(payload.get("currencySymbol").toString());

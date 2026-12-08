@@ -6,8 +6,10 @@ import com.fintrack.backend.model.FinanceTransaction;
 import com.fintrack.backend.repository.FinanceCategoryRepository;
 import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
 import com.fintrack.backend.repository.FinanceTransactionRepository;
+import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.ExcelParserService;
 import com.fintrack.backend.service.FinanceSeedService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -25,7 +27,7 @@ import java.util.*;
 
 @RestController
 @RequestMapping("/api/transactions")
-@CrossOrigin(origins = "*")
+@CrossOrigin(origins = "*", allowedHeaders = "*")
 public class TransactionController {
 
     @Autowired private FinanceTransactionRepository txRepo;
@@ -33,9 +35,11 @@ public class TransactionController {
     @Autowired private FinanceMonthlyBudgetRepository monthlyBudgetRepo;
     @Autowired private ExcelParserService excelParserService;
     @Autowired private FinanceSeedService seedService;
+    @Autowired private AuthTokenService authTokenService;
 
     @GetMapping
     public Map<String, Object> listTransactions(
+            HttpServletRequest request,
             @RequestParam(defaultValue = "Soham") String owner,
             @RequestParam(required = false) String date,
             @RequestParam(required = false) String startDate,
@@ -49,6 +53,16 @@ public class TransactionController {
             @RequestParam(required = false) String search,
             @RequestParam(required = false) BigDecimal minAmount,
             @RequestParam(required = false) BigDecimal maxAmount) {
+
+        authTokenService.requireUser(request);
+        return queryTransactions(owner, date, startDate, endDate, year, month, categoryId, categoryName, type, paymentMethod, search, minAmount, maxAmount);
+    }
+
+    private Map<String, Object> queryTransactions(
+            String owner, String date, String startDate, String endDate,
+            Integer year, Integer month, Long categoryId, String categoryName,
+            String type, String paymentMethod, String search,
+            BigDecimal minAmount, BigDecimal maxAmount) {
 
         seedService.ensureUserInitialized(owner, "Soham".equalsIgnoreCase(owner));
 
@@ -121,13 +135,17 @@ public class TransactionController {
     }
 
     @PostMapping
-    public ResponseEntity<?> createTransaction(@RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> createTransaction(HttpServletRequest request, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         try {
-            FinanceTransaction tx = buildTransactionFromPayload(new FinanceTransaction(), payload);
+            FinanceTransaction tx = buildTransactionFromPayload(new FinanceTransaction(), payload, actor);
+            tx.setOwnerUsername(actor.name());
             tx.setSource("MANUAL");
             tx.setCreatedAt(Instant.now());
             tx.setUpdatedAt(Instant.now());
             return ResponseEntity.ok(txRepo.save(tx));
+        } catch (org.springframework.web.server.ResponseStatusException rse) {
+            throw rse;
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         }
@@ -135,44 +153,59 @@ public class TransactionController {
 
     @PostMapping("/bulk")
     @Transactional
-    public ResponseEntity<?> createBulk(@RequestBody List<Map<String, Object>> rows) {
+    public ResponseEntity<?> createBulk(HttpServletRequest request, @RequestBody List<Map<String, Object>> rows) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         try {
             List<FinanceTransaction> saved = new ArrayList<>();
             for (Map<String, Object> row : rows) {
-                FinanceTransaction tx = buildTransactionFromPayload(new FinanceTransaction(), row);
+                FinanceTransaction tx = buildTransactionFromPayload(new FinanceTransaction(), row, actor);
+                tx.setOwnerUsername(actor.name());
                 tx.setSource("BULK");
                 tx.setCreatedAt(Instant.now());
                 tx.setUpdatedAt(Instant.now());
                 saved.add(txRepo.save(tx));
             }
             return ResponseEntity.ok(Map.of("importedCount", saved.size(), "transactions", saved));
+        } catch (org.springframework.web.server.ResponseStatusException rse) {
+            throw rse;
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         }
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<?> updateTransaction(@PathVariable Long id, @RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> updateTransaction(HttpServletRequest request, @PathVariable Long id, @RequestBody Map<String, Object> payload) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         FinanceTransaction existing = txRepo.findById(id).orElse(null);
         if (existing == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, existing.getOwnerUsername());
+
         try {
-            FinanceTransaction updated = buildTransactionFromPayload(existing, payload);
+            FinanceTransaction updated = buildTransactionFromPayload(existing, payload, actor);
+            updated.setOwnerUsername(actor.name());
             updated.setUpdatedAt(Instant.now());
             return ResponseEntity.ok(txRepo.save(updated));
+        } catch (org.springframework.web.server.ResponseStatusException rse) {
+            throw rse;
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         }
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<?> deleteTransaction(@PathVariable Long id) {
-        if (!txRepo.existsById(id)) return ResponseEntity.notFound().build();
+    public ResponseEntity<?> deleteTransaction(HttpServletRequest request, @PathVariable Long id) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
+        FinanceTransaction existing = txRepo.findById(id).orElse(null);
+        if (existing == null) return ResponseEntity.notFound().build();
+        authTokenService.assertOwner(actor, existing.getOwnerUsername());
+
         txRepo.deleteById(id);
         return ResponseEntity.ok(Map.of("message", "Transaction deleted", "id", id));
     }
 
     @GetMapping("/suggestions")
-    public List<Map<String, Object>> getQuickSuggestions(@RequestParam(defaultValue = "Soham") String owner) {
+    public List<Map<String, Object>> getQuickSuggestions(HttpServletRequest request, @RequestParam(defaultValue = "Soham") String owner) {
+        authTokenService.requireUser(request);
         List<FinanceTransaction> all = "ALL".equalsIgnoreCase(owner)
             ? txRepo.findAllByOrderByTxDateDescIdDesc()
             : txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc(owner);
@@ -203,12 +236,13 @@ public class TransactionController {
     @PostMapping(value = "/import-file", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Transactional
     public ResponseEntity<?> importSpreadsheet(
+            HttpServletRequest request,
             @RequestParam("file") MultipartFile file,
-            @RequestParam(defaultValue = "Soham") String owner,
             @RequestParam(defaultValue = "true") boolean importBudgets) {
+        AuthTokenService.AuthenticatedUser actor = authTokenService.requireUser(request);
         try {
             String filename = file.getOriginalFilename() != null ? file.getOriginalFilename().toLowerCase() : "";
-            String targetOwner = "ALL".equalsIgnoreCase(owner) ? "Soham" : owner.trim();
+            String targetOwner = actor.name();
             seedService.ensureUserInitialized(targetOwner, false);
 
             List<ExcelParserService.ParsedTransactionRow> txRows;
@@ -308,11 +342,13 @@ public class TransactionController {
 
     @GetMapping("/export-csv")
     public ResponseEntity<byte[]> exportCsv(
+            HttpServletRequest request,
             @RequestParam(defaultValue = "Soham") String owner,
             @RequestParam(required = false) Integer year,
             @RequestParam(required = false) Integer month) {
 
-        Map<String, Object> data = listTransactions(owner, null, null, null, year, month, null, null, null, null, null, null, null);
+        authTokenService.requireUser(request);
+        Map<String, Object> data = queryTransactions(owner, null, null, null, year, month, null, null, null, null, null, null, null);
         @SuppressWarnings("unchecked")
         List<FinanceTransaction> list = (List<FinanceTransaction>) data.get("transactions");
 
@@ -335,10 +371,8 @@ public class TransactionController {
             .body(sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    private FinanceTransaction buildTransactionFromPayload(FinanceTransaction tx, Map<String, Object> payload) {
-        String owner = payload.get("ownerUsername") != null ? payload.get("ownerUsername").toString().trim() : tx.getOwnerUsername();
-        if (owner == null || owner.isBlank() || "ALL".equalsIgnoreCase(owner)) owner = "Soham";
-        tx.setOwnerUsername(owner);
+    private FinanceTransaction buildTransactionFromPayload(FinanceTransaction tx, Map<String, Object> payload, AuthTokenService.AuthenticatedUser actor) {
+        tx.setOwnerUsername(actor.name());
 
         if (payload.get("txDate") != null) {
             tx.setTxDate(LocalDate.parse(payload.get("txDate").toString().trim()));
@@ -365,6 +399,7 @@ public class TransactionController {
         if (catId != null) {
             FinanceCategory cat = categoryRepo.findById(catId).orElse(null);
             if (cat != null) {
+                authTokenService.assertOwner(actor, cat.getOwnerUsername());
                 tx.setCategoryId(cat.getId());
                 tx.setCategoryName(cat.getName());
                 if (payload.get("type") == null) {
