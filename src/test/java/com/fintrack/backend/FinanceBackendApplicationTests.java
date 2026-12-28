@@ -270,6 +270,19 @@ class FinanceBackendApplicationTests {
         assertTrue(autoPeak.contains("Peak spending day(s) for Auto"), autoPeak);
         assertTrue(autoPeak.contains("2026-12-19"), "Should pick summed peak day 2026-12-19 (₹300), got: " + autoPeak);
         assertTrue(autoPeak.contains("₹300"), autoPeak);
+
+        // Full Ledger scope across Nov + Dec
+        List<FinanceTransaction> allTimeTxs = List.of(
+            mkTx(20L, "Soham", 2L, "Food", "3500", LocalDate.of(2026, 11, 15)),
+            mkTx(21L, "Soham", 1L, "Auto", "900", LocalDate.of(2026, 11, 20)),
+            mkTx(22L, "Soham", 2L, "Food", "1100", LocalDate.of(2026, 12, 24))
+        );
+        when(txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc("Soham")).thenReturn(allTimeTxs);
+        String fullSummary = (String) ai.chat("Soham", "Soham", 2026, 12,
+            "All-time spending summary", List.of(), "ALL").get("reply");
+        assertTrue(fullSummary.contains("Full Ledger Summary"), fullSummary);
+        assertTrue(fullSummary.contains("₹5,500"), fullSummary);
+        assertTrue(fullSummary.contains("Active Months: 2"), fullSummary);
     }
 
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {

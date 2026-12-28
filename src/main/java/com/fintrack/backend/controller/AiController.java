@@ -41,12 +41,13 @@ public class AiController {
         int year = payload.get("year") != null ? Integer.parseInt(payload.get("year").toString()) : now.getYear();
         int month = payload.get("month") != null ? Integer.parseInt(payload.get("month").toString()) : now.getMonthValue();
         String message = payload.get("message") != null ? payload.get("message").toString() : "";
+        String dataScope = payload.get("dataScope") != null ? payload.get("dataScope").toString() : "MONTH";
         List<Map<String, String>> history = payload.get("history") instanceof List<?> list
             ? (List<Map<String, String>>) list
             : List.of();
 
         try {
-            return ResponseEntity.ok(aiService.chat(actor.name(), owner, year, month, message, history));
+            return ResponseEntity.ok(aiService.chat(actor.name(), owner, year, month, message, history, dataScope));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
         }

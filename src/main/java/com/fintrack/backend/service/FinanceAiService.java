@@ -139,30 +139,74 @@ public class FinanceAiService {
             int month,
             String message,
             List<Map<String, String>> history) {
+        return chat(actorName, ownerScope, year, month, message, history, "MONTH");
+    }
+
+    public Map<String, Object> chat(
+            String actorName,
+            String ownerScope,
+            int year,
+            int month,
+            String message,
+            List<Map<String, String>> history,
+            String dataScope) {
 
         String cleanMsg = safeTrim(message);
         if (cleanMsg.isEmpty()) {
             throw new IllegalArgumentException("Please enter a question.");
         }
 
+        boolean fullLedger = "ALL".equalsIgnoreCase(safeTrim(dataScope));
         LocalDate today = LocalDate.now(IST);
         YearMonth ym = YearMonth.of(year, month);
         YearMonth prevYm = ym.minusMonths(1);
+        boolean allOwners = ownerScope == null || ownerScope.isBlank() || "ALL".equalsIgnoreCase(ownerScope.trim());
+
+        List<ProviderConfig> providers = resolveProviders();
+        boolean quotaAvailable = getQuotaUsed(actorName) < dailyLimitPerUser;
+        String fallbackReason = null;
+
+        if (fullLedger) {
+            List<FinanceTransaction> allTxs = allOwners
+                ? txRepo.findAllByOrderByTxDateDescIdDesc()
+                : txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc(ownerScope.trim());
+
+            if (!providers.isEmpty() && quotaAvailable) {
+                String contextJson = buildFullLedgerContextJson(ownerScope, today, allTxs);
+                String systemPrompt =
+                    "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
+                    "The user selected FULL LEDGER (All Time) scope. Answer ONLY using the verified JSON rollup below across all months and years. " +
+                    "Never invent transactions or totals. Respect exact requested counts (e.g. top 10). Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
+                List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
+
+                for (ProviderConfig provider : providers) {
+                    try {
+                        String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
+                        if (!isBlank(reply)) {
+                            incrementQuota(actorName);
+                            return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null);
+                        }
+                    } catch (Exception ex) {
+                        fallbackReason = provider.name() + " unavailable (" + shortMsg(ex) + ")";
+                    }
+                }
+            } else if (!providers.isEmpty()) {
+                fallbackReason = "Daily AI quota reached (" + dailyLimitPerUser + "/" + dailyLimitPerUser + ")";
+            }
+
+            String localReply = answerFullLedgerWithLocalSmartEngine(cleanMsg, ownerScope, today, allTxs, history);
+            return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason);
+        }
 
         Map<String, Object> monthly = analyticsService.getMonthlyAnalytics(ownerScope, year, month);
         Map<String, Object> prevMonthly = analyticsService.getMonthlyAnalytics(ownerScope, prevYm.getYear(), prevYm.getMonthValue());
         Map<String, Object> daily = analyticsService.getDailyAnalytics(ownerScope, today);
         Map<String, Object> yearly = analyticsService.getYearlyAnalytics(ownerScope, year);
 
-        boolean allOwners = ownerScope == null || ownerScope.isBlank() || "ALL".equalsIgnoreCase(ownerScope.trim());
         List<FinanceTransaction> monthTxs = allOwners
             ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ym.atDay(1), ym.atEndOfMonth())
             : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ym.atDay(1), ym.atEndOfMonth());
         List<FinanceTransaction> llmRecentTxs = monthTxs.stream().limit(55).toList();
-
-        List<ProviderConfig> providers = resolveProviders();
-        boolean quotaAvailable = getQuotaUsed(actorName) < dailyLimitPerUser;
-        String fallbackReason = null;
 
         if (!providers.isEmpty() && quotaAvailable) {
             String contextJson = buildAnonymizedContextJson(ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, llmRecentTxs);
@@ -173,20 +217,7 @@ public class FinanceAiService {
                 "If asked to modify data directly, explain that changes require user confirmation in Smart Entry or the ledger form. " +
                 "Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
 
-            List<Map<String, String>> messages = new ArrayList<>();
-            messages.add(Map.of("role", "system", "content", systemPrompt));
-            if (history != null) {
-                int start = Math.max(0, history.size() - 6);
-                for (int i = start; i < history.size(); i++) {
-                    Map<String, String> h = history.get(i);
-                    String role = "assistant".equalsIgnoreCase(h.get("role")) ? "assistant" : "user";
-                    String content = safeTrim(h.get("content"));
-                    if (!content.isEmpty()) {
-                        messages.add(Map.of("role", role, "content", content.length() > 800 ? content.substring(0, 800) : content));
-                    }
-                }
-            }
-            messages.add(Map.of("role", "user", "content", cleanMsg));
+            List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
 
             for (ProviderConfig provider : providers) {
                 try {
@@ -205,6 +236,24 @@ public class FinanceAiService {
 
         String localReply = answerWithLocalSmartEngine(cleanMsg, ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, history);
         return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason);
+    }
+
+    private List<Map<String, String>> buildPromptMessages(String systemPrompt, List<Map<String, String>> history, String cleanMsg) {
+        List<Map<String, String>> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", systemPrompt));
+        if (history != null) {
+            int start = Math.max(0, history.size() - 6);
+            for (int i = start; i < history.size(); i++) {
+                Map<String, String> h = history.get(i);
+                String role = "assistant".equalsIgnoreCase(h.get("role")) ? "assistant" : "user";
+                String content = safeTrim(h.get("content"));
+                if (!content.isEmpty()) {
+                    messages.add(Map.of("role", role, "content", content.length() > 800 ? content.substring(0, 800) : content));
+                }
+            }
+        }
+        messages.add(Map.of("role", "user", "content", cleanMsg));
+        return messages;
     }
 
     public Map<String, Object> parseEntry(String actorName, String text, String defaultDateIso) {
@@ -955,6 +1004,224 @@ public class FinanceAiService {
             (t.getDescription() != null ? t.getDescription().replace("|", " ") : "")
         ).toList());
         return toJsonSafe(payload);
+    }
+
+    private String buildFullLedgerContextJson(String ownerScope, LocalDate today, List<FinanceTransaction> allTxs) {
+        BigDecimal totalExp = BigDecimal.ZERO;
+        BigDecimal totalInc = BigDecimal.ZERO;
+        BigDecimal totalSav = BigDecimal.ZERO;
+        LocalDate minDate = null;
+        LocalDate maxDate = null;
+
+        Map<Integer, BigDecimal[]> byYear = new TreeMap<>();
+        Map<YearMonth, BigDecimal[]> byMonth = new TreeMap<>();
+        Map<String, List<FinanceTransaction>> expByCat = new LinkedHashMap<>();
+        Map<String, BigDecimal> paymentSplit = new LinkedHashMap<>();
+        Map<String, BigDecimal[]> descRollup = new HashMap<>();
+        List<FinanceTransaction> allExpenses = new ArrayList<>();
+
+        for (FinanceTransaction t : allTxs) {
+            LocalDate d = t.getTxDate();
+            if (d != null) {
+                if (minDate == null || d.isBefore(minDate)) minDate = d;
+                if (maxDate == null || d.isAfter(maxDate)) maxDate = d;
+            }
+            String type = t.getType() != null ? t.getType().toUpperCase(Locale.ROOT) : "EXPENSE";
+            BigDecimal amt = t.getAmount() != null ? t.getAmount() : BigDecimal.ZERO;
+            int idx = "INCOME".equals(type) ? 1 : ("SAVINGS".equals(type) ? 2 : 0);
+
+            if (idx == 0) {
+                totalExp = totalExp.add(amt);
+                allExpenses.add(t);
+                String cat = t.getCategoryName() != null && !t.getCategoryName().isBlank() ? t.getCategoryName().trim() : "Other";
+                expByCat.computeIfAbsent(cat, k -> new ArrayList<>()).add(t);
+                String pm = t.getPaymentMethod() != null ? t.getPaymentMethod() : "UPI";
+                paymentSplit.put(pm, paymentSplit.getOrDefault(pm, BigDecimal.ZERO).add(amt));
+                String desc = t.getDescription() != null && !t.getDescription().isBlank() ? t.getDescription().trim() : "Untitled";
+                BigDecimal[] ds = descRollup.computeIfAbsent(desc, k -> new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO});
+                ds[0] = ds[0].add(amt);
+                ds[1] = ds[1].add(BigDecimal.ONE);
+            } else if (idx == 1) {
+                totalInc = totalInc.add(amt);
+            } else {
+                totalSav = totalSav.add(amt);
+            }
+
+            if (d != null) {
+                BigDecimal[] ys = byYear.computeIfAbsent(d.getYear(), k -> new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
+                ys[idx] = ys[idx].add(amt);
+                ys[3] = ys[3].add(BigDecimal.ONE);
+
+                YearMonth ym = YearMonth.from(d);
+                BigDecimal[] ms = byMonth.computeIfAbsent(ym, k -> new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO});
+                ms[idx] = ms[idx].add(amt);
+                ms[3] = ms[3].add(BigDecimal.ONE);
+            }
+        }
+
+        // Compact merged category summary (case-insensitive normalized)
+        Map<String, List<FinanceTransaction>> normCat = new LinkedHashMap<>();
+        Map<String, String> catDisplay = new LinkedHashMap<>();
+        expByCat.forEach((name, list) -> {
+            String key = name.toLowerCase(Locale.ROOT);
+            catDisplay.putIfAbsent(key, name);
+            normCat.computeIfAbsent(key, k -> new ArrayList<>()).addAll(list);
+        });
+
+        final BigDecimal finalTotalExp = totalExp;
+        List<String> catLines = normCat.entrySet().stream()
+            .map(e -> {
+                BigDecimal sum = e.getValue().stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+                List<DaySpendSummary> pk = computeTopSpendingDays(e.getValue(), 1);
+                String pkStr = pk.isEmpty() ? "" : "|peak=" + pk.get(0).date() + ":" + pk.get(0).total();
+                double share = finalTotalExp.compareTo(BigDecimal.ZERO) > 0
+                    ? Math.round((sum.doubleValue() / finalTotalExp.doubleValue()) * 1000.0) / 10.0
+                    : 0.0;
+                return Map.entry(sum, catDisplay.get(e.getKey()) + "=" + sum + "(" + share + "%," + e.getValue().size() + "tx)" + pkStr);
+            })
+            .sorted((a, b) -> b.getKey().compareTo(a.getKey()))
+            .map(Map.Entry::getValue)
+            .toList();
+
+        List<DaySpendSummary> topDays = computeTopSpendingDays(allExpenses, 5);
+        List<String> topExpenses = allExpenses.stream()
+            .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
+            .limit(15)
+            .map(t -> t.getTxDate() + "|" + t.getCategoryName() + "|" + t.getAmount() + "|" + t.getPaymentMethod() + "|" + (t.getDescription() != null ? t.getDescription().replace("|", " ") : ""))
+            .toList();
+        List<String> topDescriptions = descRollup.entrySet().stream()
+            .sorted((a, b) -> b.getValue()[0].compareTo(a.getValue()[0]))
+            .limit(10)
+            .map(e -> e.getKey() + "=" + e.getValue()[0] + "(" + e.getValue()[1].intValue() + "x)")
+            .toList();
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("todayIST", today.toString());
+        payload.put("scope", "FULL_LEDGER_ALL_TIME");
+        payload.put("activeScope", isAllOwners(ownerScope) ? "Combined Household" : ownerScope);
+        payload.put("dateRange", (minDate != null ? minDate + " to " + maxDate : "No entries") + " (" + allTxs.size() + " total entries)");
+        payload.put("allTimeTotals", Map.of(
+            "expense", totalExp,
+            "income", totalInc,
+            "savings", totalSav,
+            "netCashflow", totalInc.subtract(totalExp)
+        ));
+        payload.put("byYear", byYear.entrySet().stream()
+            .map(e -> e.getKey() + ":exp=" + e.getValue()[0] + ",inc=" + e.getValue()[1] + ",sav=" + e.getValue()[2] + ",tx=" + e.getValue()[3].intValue())
+            .toList());
+        payload.put("byMonth", byMonth.entrySet().stream()
+            .map(e -> e.getKey() + ":exp=" + e.getValue()[0] + ",inc=" + e.getValue()[1] + ",sav=" + e.getValue()[2] + ",tx=" + e.getValue()[3].intValue())
+            .toList());
+        payload.put("byCategory", catLines);
+        payload.put("paymentSplit", paymentSplit);
+        payload.put("peakSpendingDays", topDays.stream().map(d -> d.date() + "(" + dayName(d.date()) + "):" + d.total() + "/" + d.count() + "tx/top=" + d.topCategory()).toList());
+        payload.put("topExpenses", topExpenses);
+        payload.put("topDescriptions", topDescriptions);
+        payload.put("recentEntries", allTxs.stream().limit(20).map(t ->
+            t.getTxDate() + "|" + t.getCategoryName() + "|" + t.getAmount() + "|" + t.getType() + "|" +
+            (t.getDescription() != null ? t.getDescription().replace("|", " ") : "")
+        ).toList());
+        return toJsonSafe(payload);
+    }
+
+    private String answerFullLedgerWithLocalSmartEngine(
+            String question,
+            String ownerScope,
+            LocalDate today,
+            List<FinanceTransaction> allTxs,
+            List<Map<String, String>> history) {
+
+        String scopeLabel = isAllOwners(ownerScope) ? "Combined Household" : ownerScope + "'s Ledger";
+        if (allTxs.isEmpty()) {
+            return "No transactions recorded yet in Full Ledger for " + scopeLabel + ".";
+        }
+
+        String qRaw = question.toLowerCase(Locale.ROOT);
+        Integer requestedN = extractRequestedCount(qRaw);
+        int topN = requestedN != null ? requestedN : 10;
+
+        BigDecimal totalExp = BigDecimal.ZERO;
+        BigDecimal totalInc = BigDecimal.ZERO;
+        BigDecimal totalSav = BigDecimal.ZERO;
+        Map<YearMonth, BigDecimal> monthExp = new TreeMap<>();
+        Map<String, List<FinanceTransaction>> expByNormCat = new LinkedHashMap<>();
+        Map<String, String> catDisplay = new LinkedHashMap<>();
+        Map<String, BigDecimal> paySplit = new LinkedHashMap<>();
+        List<FinanceTransaction> expenses = new ArrayList<>();
+
+        for (FinanceTransaction t : allTxs) {
+            BigDecimal amt = t.getAmount() != null ? t.getAmount() : BigDecimal.ZERO;
+            String type = t.getType() != null ? t.getType().toUpperCase(Locale.ROOT) : "EXPENSE";
+            if ("INCOME".equals(type)) {
+                totalInc = totalInc.add(amt);
+            } else if ("SAVINGS".equals(type)) {
+                totalSav = totalSav.add(amt);
+            } else {
+                totalExp = totalExp.add(amt);
+                expenses.add(t);
+                if (t.getTxDate() != null) {
+                    YearMonth ym = YearMonth.from(t.getTxDate());
+                    monthExp.put(ym, monthExp.getOrDefault(ym, BigDecimal.ZERO).add(amt));
+                }
+                String cn = t.getCategoryName() != null && !t.getCategoryName().isBlank() ? t.getCategoryName().trim() : "Other";
+                String key = cn.toLowerCase(Locale.ROOT);
+                catDisplay.putIfAbsent(key, cn);
+                expByNormCat.computeIfAbsent(key, k -> new ArrayList<>()).add(t);
+                String pm = t.getPaymentMethod() != null ? t.getPaymentMethod() : "UPI";
+                paySplit.put(pm, paySplit.getOrDefault(pm, BigDecimal.ZERO).add(amt));
+            }
+        }
+
+        // Category-specific lookup across all time
+        for (String key : expByNormCat.keySet()) {
+            if (Pattern.compile("\\b" + Pattern.quote(key) + "\\b").matcher(qRaw).find()) {
+                List<FinanceTransaction> catList = expByNormCat.get(key);
+                BigDecimal sum = catList.stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+                List<DaySpendSummary> peak = computeTopSpendingDays(catList, 3);
+                StringBuilder sb = new StringBuilder(String.format("%s — Full Ledger (%s)\n• Total Spent: %s across %d entries\n",
+                    catDisplay.get(key), scopeLabel, inr(sum), catList.size()));
+                sb.append("Peak spending day(s):\n");
+                for (int i = 0; i < peak.size(); i++) {
+                    DaySpendSummary d = peak.get(i);
+                    sb.append(String.format("%d. %s (%s) — %s (%d entries)\n", i + 1, d.date(), dayName(d.date()), inr(d.total()), d.count()));
+                }
+                return sb.toString().trim();
+            }
+        }
+
+        if (qRaw.contains("compare") || qRaw.contains("months") || qRaw.contains("monthly")) {
+            StringBuilder sb = new StringBuilder(String.format("Monthly Spending Trend — Full Ledger (%s):\n", scopeLabel));
+            monthExp.forEach((ym, amt) -> sb.append(String.format("• %s: %s\n", ym, inr(amt))));
+            return sb.toString().trim();
+        }
+        if (qRaw.contains("payment") || qRaw.contains("mode") || qRaw.contains("upi") || qRaw.contains("cash") || qRaw.contains("card")) {
+            StringBuilder sb = new StringBuilder(String.format("All-Time Payment Mode Split (%s):\n", scopeLabel));
+            paySplit.forEach((mode, amt) -> sb.append(String.format("• %s: %s\n", mode.replace("_", " "), inr(amt))));
+            return sb.toString().trim();
+        }
+        if (qRaw.contains("top") || qRaw.contains("largest") || qRaw.contains("biggest") || qRaw.contains("day") || qRaw.contains("highest")) {
+            List<String> sections = new ArrayList<>();
+            if (qRaw.contains("day") || qRaw.contains("date")) {
+                sections.add(buildPeakDaysSection(expenses, "All Time", scopeLabel, 5));
+            }
+            sections.add(buildTopEntriesSection(expenses, "All Time", scopeLabel, topN, null));
+            return String.join("\n\n", sections);
+        }
+
+        List<Map.Entry<String, BigDecimal>> topCats = expByNormCat.entrySet().stream()
+            .map(e -> Map.entry(catDisplay.get(e.getKey()), e.getValue().stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add)))
+            .sorted((a, b) -> b.getValue().compareTo(a.getValue()))
+            .limit(5)
+            .toList();
+
+        StringBuilder sb = new StringBuilder(String.format(
+            "Full Ledger Summary (%s · %d entries)\n• All-Time Expense: %s\n• All-Time Income: %s\n• All-Time Savings: %s\n• Active Months: %d\n\nTop Categories:\n",
+            scopeLabel, allTxs.size(), inr(totalExp), inr(totalInc), inr(totalSav), monthExp.size()
+        ));
+        for (int i = 0; i < topCats.size(); i++) {
+            sb.append(String.format("%d. %s — %s\n", i + 1, topCats.get(i).getKey(), inr(topCats.get(i).getValue())));
+        }
+        return sb.toString().trim();
     }
 
     private FinanceCategory findBestCategory(String candidateName, String rawText, String preferredType, List<FinanceCategory> ownCats) {
