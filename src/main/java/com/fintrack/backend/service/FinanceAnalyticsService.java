@@ -28,7 +28,27 @@ public class FinanceAnalyticsService {
     @Autowired private FinanceCategoryRepository categoryRepo;
     @Autowired private FinanceMonthlyBudgetRepository monthlyBudgetRepo;
 
+    @Autowired
+    public FinanceAnalyticsService() {}
+
+    public FinanceAnalyticsService(
+            FinanceTransactionRepository txRepo,
+            FinanceCategoryRepository categoryRepo,
+            FinanceMonthlyBudgetRepository monthlyBudgetRepo) {
+        this.txRepo = txRepo;
+        this.categoryRepo = categoryRepo;
+        this.monthlyBudgetRepo = monthlyBudgetRepo;
+    }
+
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
+    private static String normCatName(String name) {
+        return (name == null || name.isBlank()) ? "other" : name.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String normType(String type) {
+        return (type == null || type.isBlank()) ? "EXPENSE" : type.trim().toUpperCase(Locale.ROOT);
+    }
 
     private boolean isAllOwners(String owner) {
         return owner == null || owner.isBlank() || "ALL".equalsIgnoreCase(owner.trim());
@@ -186,22 +206,46 @@ public class FinanceAnalyticsService {
             : BigDecimal.ZERO;
         BigDecimal projectedSpend = avgDailySpend.multiply(BigDecimal.valueOf(totalDays)).setScale(2, RoundingMode.HALF_UP);
 
-        // Category breakdown (including deleted/legacy category names if any transaction points to a missing id)
-        Map<String, List<FinanceTransaction>> txByCatName = txs.stream()
-            .collect(Collectors.groupingBy(t -> t.getCategoryName() != null ? t.getCategoryName() : "Other"));
+        // Group by normalized (name, type) so Combined Household (owner=ALL) merges partner categories seamlessly.
+        Map<String, List<FinanceTransaction>> txByCatKey = new LinkedHashMap<>();
+        for (FinanceTransaction t : txs) {
+            String key = normCatName(t.getCategoryName()) + "::" + normType(t.getType());
+            txByCatKey.computeIfAbsent(key, k -> new ArrayList<>()).add(t);
+        }
 
-        List<Map<String, Object>> categoryRows = new ArrayList<>();
-        Set<String> seenNames = new HashSet<>();
+        record MergedBucket(FinanceCategory representative, BigDecimal totalBudget) {}
+        Map<String, MergedBucket> mergedByKey = new LinkedHashMap<>();
 
         for (FinanceCategory c : categories) {
-            if (!c.isActive() && !txByCatName.containsKey(c.getName())) continue;
-            seenNames.add(c.getName().toLowerCase());
-            List<FinanceTransaction> catTxs = txByCatName.getOrDefault(c.getName(), List.of());
+            String cType = normType(c.getType());
+            String key = normCatName(c.getName()) + "::" + cType;
+            if (!c.isActive() && !txByCatKey.containsKey(key)) continue;
+
+            BigDecimal cBudget = c.isActive()
+                ? budgetMap.getOrDefault(c.getId(), c.getDefaultBudget() != null ? c.getDefaultBudget() : BigDecimal.ZERO)
+                : BigDecimal.ZERO;
+
+            MergedBucket existing = mergedByKey.get(key);
+            if (existing == null) {
+                mergedByKey.put(key, new MergedBucket(c, cBudget));
+            } else {
+                FinanceCategory rep = (!existing.representative().isActive() && c.isActive()) ? c : existing.representative();
+                mergedByKey.put(key, new MergedBucket(rep, existing.totalBudget().add(cBudget)));
+            }
+        }
+
+        List<Map<String, Object>> categoryRows = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+
+        for (Map.Entry<String, MergedBucket> entry : mergedByKey.entrySet()) {
+            String key = entry.getKey();
+            seenKeys.add(key);
+            FinanceCategory c = entry.getValue().representative();
+            BigDecimal budget = entry.getValue().totalBudget();
+            List<FinanceTransaction> catTxs = txByCatKey.getOrDefault(key, List.of());
             BigDecimal actual = catTxs.stream()
-                .filter(t -> c.getType().equalsIgnoreCase(t.getType()))
                 .map(FinanceTransaction::getAmount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-            BigDecimal budget = budgetMap.getOrDefault(c.getId(), c.getDefaultBudget() != null ? c.getDefaultBudget() : BigDecimal.ZERO);
 
             if ("EXPENSE".equalsIgnoreCase(c.getType())) {
                 categoryRows.add(buildCategoryRow(c, budget, actual, totalExpense, catTxs.size()));
@@ -211,14 +255,17 @@ public class FinanceAnalyticsService {
         }
 
         // Catch any orphaned/custom category names from imported transactions not in active list
-        for (Map.Entry<String, List<FinanceTransaction>> entry : txByCatName.entrySet()) {
-            if (seenNames.contains(entry.getKey().toLowerCase())) continue;
+        for (Map.Entry<String, List<FinanceTransaction>> entry : txByCatKey.entrySet()) {
+            if (seenKeys.contains(entry.getKey()) || !entry.getKey().endsWith("::EXPENSE")) continue;
             List<FinanceTransaction> catTxs = entry.getValue();
             BigDecimal actual = sumByType(catTxs, "EXPENSE");
             if (actual.compareTo(BigDecimal.ZERO) > 0) {
+                String displayName = catTxs.get(0).getCategoryName() != null && !catTxs.get(0).getCategoryName().isBlank()
+                    ? catTxs.get(0).getCategoryName().trim()
+                    : "Other";
                 Map<String, Object> row = new LinkedHashMap<>();
                 row.put("categoryId", null);
-                row.put("name", entry.getKey());
+                row.put("name", displayName);
                 row.put("type", "EXPENSE");
                 row.put("icon", "📦");
                 row.put("color", "#64748B");
@@ -301,7 +348,7 @@ public class FinanceAnalyticsService {
         Map<String, Integer> descCounts = new HashMap<>();
         for (FinanceTransaction t : txs) {
             if (!"EXPENSE".equals(t.getType())) continue;
-            String key = t.getDescription().trim();
+            String key = (t.getDescription() != null && !t.getDescription().isBlank()) ? t.getDescription().trim() : "Untitled";
             descSums.put(key, descSums.getOrDefault(key, BigDecimal.ZERO).add(t.getAmount()));
             descCounts.put(key, descCounts.getOrDefault(key, 0) + 1);
         }
@@ -428,30 +475,61 @@ public class FinanceAnalyticsService {
             monthlyTrend.add(row);
         }
 
-        // Category x Month matrix
-        List<Map<String, Object>> categoryMatrix = new ArrayList<>();
+        // Category x Month matrix merged across owners in Combined Household view
+        Map<String, FinanceCategory> mergedExpenseCats = new LinkedHashMap<>();
+        Map<Long, String> catIdToNormName = new HashMap<>();
         for (FinanceCategory c : categories) {
             if (!"EXPENSE".equalsIgnoreCase(c.getType())) continue;
-            BigDecimal[] months = new BigDecimal[12];
-            Arrays.fill(months, BigDecimal.ZERO);
-            BigDecimal catYearTotal = BigDecimal.ZERO;
-            for (FinanceTransaction t : yearTxs) {
-                if (!"EXPENSE".equals(t.getType())) continue;
-                boolean match = (c.getId().equals(t.getCategoryId())) || c.getName().equalsIgnoreCase(t.getCategoryName());
-                if (match) {
-                    int idx = t.getTxDate().getMonthValue() - 1;
-                    months[idx] = months[idx].add(t.getAmount());
-                    catYearTotal = catYearTotal.add(t.getAmount());
-                }
+            String key = normCatName(c.getName());
+            if (c.getId() != null) {
+                catIdToNormName.put(c.getId(), key);
             }
-            if (!c.isActive() && catYearTotal.compareTo(BigDecimal.ZERO) == 0) continue;
+            FinanceCategory existing = mergedExpenseCats.get(key);
+            if (existing == null || (!existing.isActive() && c.isActive())) {
+                mergedExpenseCats.put(key, c);
+            }
+        }
+
+        Map<String, BigDecimal[]> monthsByCatKey = new LinkedHashMap<>();
+        Map<String, BigDecimal> totalByCatKey = new LinkedHashMap<>();
+        Map<String, String> orphanDisplayNames = new LinkedHashMap<>();
+        for (String key : mergedExpenseCats.keySet()) {
+            BigDecimal[] arr = new BigDecimal[12];
+            Arrays.fill(arr, BigDecimal.ZERO);
+            monthsByCatKey.put(key, arr);
+            totalByCatKey.put(key, BigDecimal.ZERO);
+        }
+
+        for (FinanceTransaction t : yearTxs) {
+            if (!"EXPENSE".equals(t.getType())) continue;
+            String key = t.getCategoryId() != null && catIdToNormName.containsKey(t.getCategoryId())
+                ? catIdToNormName.get(t.getCategoryId())
+                : normCatName(t.getCategoryName());
+            if (!monthsByCatKey.containsKey(key)) {
+                BigDecimal[] arr = new BigDecimal[12];
+                Arrays.fill(arr, BigDecimal.ZERO);
+                monthsByCatKey.put(key, arr);
+                totalByCatKey.put(key, BigDecimal.ZERO);
+                String raw = t.getCategoryName() != null && !t.getCategoryName().isBlank() ? t.getCategoryName().trim() : "Other";
+                orphanDisplayNames.put(key, raw);
+            }
+            int idx = t.getTxDate().getMonthValue() - 1;
+            monthsByCatKey.get(key)[idx] = monthsByCatKey.get(key)[idx].add(t.getAmount());
+            totalByCatKey.put(key, totalByCatKey.get(key).add(t.getAmount()));
+        }
+
+        List<Map<String, Object>> categoryMatrix = new ArrayList<>();
+        for (String key : monthsByCatKey.keySet()) {
+            FinanceCategory c = mergedExpenseCats.get(key);
+            BigDecimal catYearTotal = totalByCatKey.getOrDefault(key, BigDecimal.ZERO);
+            if (c != null && !c.isActive() && catYearTotal.compareTo(BigDecimal.ZERO) == 0) continue;
 
             Map<String, Object> cm = new LinkedHashMap<>();
-            cm.put("categoryId", c.getId());
-            cm.put("name", c.getName());
-            cm.put("icon", c.getIcon());
-            cm.put("color", c.getColor());
-            cm.put("monthlyAmounts", Arrays.asList(months));
+            cm.put("categoryId", c != null ? c.getId() : null);
+            cm.put("name", c != null ? c.getName() : orphanDisplayNames.getOrDefault(key, "Other"));
+            cm.put("icon", c != null ? c.getIcon() : "📦");
+            cm.put("color", c != null ? c.getColor() : "#64748B");
+            cm.put("monthlyAmounts", Arrays.asList(monthsByCatKey.get(key)));
             cm.put("annualTotal", catYearTotal);
             cm.put("sharePercent", calcPercent(catYearTotal, annualExpense));
             categoryMatrix.add(cm);

@@ -1,19 +1,32 @@
 package com.fintrack.backend;
 
+import com.fintrack.backend.model.FinanceCategory;
+import com.fintrack.backend.model.FinanceTransaction;
+import com.fintrack.backend.repository.FinanceCategoryRepository;
+import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
+import com.fintrack.backend.repository.FinanceTransactionRepository;
 import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.ExcelParserService;
+import com.fintrack.backend.service.FinanceAnalyticsService;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.when;
 
 class FinanceBackendApplicationTests {
 
@@ -95,6 +108,77 @@ class FinanceBackendApplicationTests {
         String tampered = token.substring(0, token.length() - 2) + "xx";
         ResponseStatusException unauth = assertThrows(ResponseStatusException.class, () -> svc.verifyToken(tampered));
         assertEquals(HttpStatus.UNAUTHORIZED, unauth.getStatusCode());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void combinedHouseholdMergesDuplicateCategoriesAcrossMonthlyAndYearlyAnalytics() {
+        FinanceTransactionRepository txRepo = Mockito.mock(FinanceTransactionRepository.class);
+        FinanceCategoryRepository catRepo = Mockito.mock(FinanceCategoryRepository.class);
+        FinanceMonthlyBudgetRepository budgetRepo = Mockito.mock(FinanceMonthlyBudgetRepository.class);
+
+        FinanceCategory sohamFood = mkCat(1L, "Soham", "Food", "4000", true);
+        FinanceCategory sairindhriFood = mkCat(2L, "Sairindhri", "Food", "2000", true);
+        FinanceCategory sohamHome = mkCat(3L, "Soham", "Home", "7800", true);
+
+        FinanceTransaction t1 = mkTx(10L, "Soham", 1L, "Food", "1200", LocalDate.of(2026, 12, 5));
+        FinanceTransaction t2 = mkTx(11L, "Sairindhri", 2L, "Food", "800", LocalDate.of(2026, 12, 10));
+        FinanceTransaction t3 = mkTx(12L, "Soham", 3L, "Home", "6000", LocalDate.of(2026, 12, 2));
+
+        when(catRepo.findAllByOrderBySortOrderAscNameAsc())
+            .thenReturn(List.of(sohamFood, sairindhriFood, sohamHome));
+        when(txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(any(), any()))
+            .thenReturn(List.of(t1, t2, t3));
+        when(txRepo.findAllByOrderByTxDateDescIdDesc())
+            .thenReturn(List.of(t1, t2, t3));
+        when(budgetRepo.findByBudgetYearAndBudgetMonth(anyInt(), anyInt()))
+            .thenReturn(List.of());
+        when(budgetRepo.findByBudgetYear(anyInt()))
+            .thenReturn(List.of());
+
+        FinanceAnalyticsService service = new FinanceAnalyticsService(txRepo, catRepo, budgetRepo);
+
+        Map<String, Object> monthly = service.getMonthlyAnalytics("ALL", 2026, 12);
+        assertEquals(new BigDecimal("13800"), monthly.get("totalBudget"));
+        assertEquals(new BigDecimal("8000"), monthly.get("totalExpense"));
+
+        List<Map<String, Object>> mCats = (List<Map<String, Object>>) monthly.get("categories");
+        assertEquals(2, mCats.size(), "Food should be merged into a single row alongside Home");
+        Map<String, Object> foodRow = mCats.stream().filter(c -> "Food".equals(c.get("name"))).findFirst().orElseThrow();
+        assertEquals(new BigDecimal("6000"), foodRow.get("budget"));
+        assertEquals(new BigDecimal("2000"), foodRow.get("actual"));
+        assertEquals(2, foodRow.get("txCount"));
+        assertEquals(25.0, (Double) foodRow.get("sharePercent"), 0.01);
+
+        Map<String, Object> yearly = service.getYearlyAnalytics("ALL", 2026);
+        List<Map<String, Object>> matrix = (List<Map<String, Object>>) yearly.get("categoryMatrix");
+        assertEquals(2, matrix.size(), "Yearly matrix should also merge duplicate household categories");
+        Map<String, Object> foodMatrix = matrix.stream().filter(c -> "Food".equals(c.get("name"))).findFirst().orElseThrow();
+        assertEquals(new BigDecimal("2000"), foodMatrix.get("annualTotal"));
+    }
+
+    private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
+        FinanceCategory c = new FinanceCategory();
+        c.setId(id);
+        c.setOwnerUsername(owner);
+        c.setName(name);
+        c.setType("EXPENSE");
+        c.setDefaultBudget(new BigDecimal(budget));
+        c.setActive(active);
+        return c;
+    }
+
+    private FinanceTransaction mkTx(Long id, String owner, Long catId, String catName, String amt, LocalDate date) {
+        FinanceTransaction t = new FinanceTransaction();
+        t.setId(id);
+        t.setOwnerUsername(owner);
+        t.setDescription("Entry " + id);
+        t.setCategoryId(catId);
+        t.setCategoryName(catName);
+        t.setType("EXPENSE");
+        t.setAmount(new BigDecimal(amt));
+        t.setTxDate(date);
+        return t;
     }
 
     private void writeEntry(ZipOutputStream zos, String name, String xml) throws Exception {
