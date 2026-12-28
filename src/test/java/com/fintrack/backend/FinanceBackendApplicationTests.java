@@ -7,6 +7,7 @@ import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
 import com.fintrack.backend.repository.FinanceTransactionRepository;
 import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.ExcelParserService;
+import com.fintrack.backend.service.FinanceAiService;
 import com.fintrack.backend.service.FinanceAnalyticsService;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -155,6 +156,62 @@ class FinanceBackendApplicationTests {
         assertEquals(2, matrix.size(), "Yearly matrix should also merge duplicate household categories");
         Map<String, Object> foodMatrix = matrix.stream().filter(c -> "Food".equals(c.get("name"))).findFirst().orElseThrow();
         assertEquals(new BigDecimal("2000"), foodMatrix.get("annualTotal"));
+    }
+
+    @Test
+    void aiServiceLocalSmartModeParsesNaturalLanguageAndAnswersChat() {
+        FinanceTransactionRepository txRepo = Mockito.mock(FinanceTransactionRepository.class);
+        FinanceCategoryRepository catRepo = Mockito.mock(FinanceCategoryRepository.class);
+        FinanceMonthlyBudgetRepository budgetRepo = Mockito.mock(FinanceMonthlyBudgetRepository.class);
+
+        FinanceCategory autoCat = mkCat(1L, "Soham", "Auto", "1800", true);
+        FinanceCategory foodCat = mkCat(2L, "Soham", "Food", "4000", true);
+        FinanceCategory salaryCat = mkCat(3L, "Soham", "Salary", "0", true);
+        salaryCat.setType("INCOME");
+
+        FinanceTransaction t1 = mkTx(10L, "Soham", 2L, "Food", "4500", LocalDate.of(2026, 12, 5));
+        t1.setDescription("Zomato dinner");
+
+        when(catRepo.findByOwnerUsernameAndActiveTrueOrderBySortOrderAscNameAsc("Soham"))
+            .thenReturn(List.of(autoCat, foodCat, salaryCat));
+        when(catRepo.findByOwnerUsernameOrderBySortOrderAscNameAsc("Soham"))
+            .thenReturn(List.of(autoCat, foodCat, salaryCat));
+        when(txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(any(), any(), any()))
+            .thenReturn(List.of(t1));
+        when(txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc("Soham"))
+            .thenReturn(List.of(t1));
+        when(budgetRepo.findByOwnerUsernameAndBudgetYearAndBudgetMonth(any(), anyInt(), anyInt()))
+            .thenReturn(List.of());
+        when(budgetRepo.findByOwnerUsernameAndBudgetYear(any(), anyInt()))
+            .thenReturn(List.of());
+
+        FinanceAnalyticsService analytics = new FinanceAnalyticsService(txRepo, catRepo, budgetRepo);
+        FinanceAiService ai = new FinanceAiService(analytics, txRepo, catRepo, "", "", "", "", "", "", "", 35);
+
+        Map<String, Object> status = ai.getStatus("Soham");
+        assertEquals(false, status.get("configured"));
+        assertEquals("Local Smart Mode", status.get("activeProvider"));
+
+        Map<String, Object> autoParsed = ai.parseEntry("Soham", "180 auto to office cash yesterday", "2026-12-28");
+        assertEquals(new BigDecimal("180.00"), autoParsed.get("amount"));
+        assertEquals("Auto", autoParsed.get("categoryName"));
+        assertEquals("CASH", autoParsed.get("paymentMethod"));
+        assertEquals("EXPENSE", autoParsed.get("type"));
+
+        Map<String, Object> salParsed = ai.parseEntry("Soham", "Received 50000 salary bank transfer today", "2026-12-28");
+        assertEquals(new BigDecimal("50000.00"), salParsed.get("amount"));
+        assertEquals("INCOME", salParsed.get("type"));
+        assertEquals("BANK_TRANSFER", salParsed.get("paymentMethod"));
+        assertEquals("Salary", salParsed.get("categoryName"));
+
+        Map<String, Object> datedParsed = ai.parseEntry("Soham", "Grocery 620 upi 12 Dec", "2026-12-28");
+        assertEquals(new BigDecimal("620.00"), datedParsed.get("amount"));
+        assertEquals("2026-12-12", datedParsed.get("txDate"));
+
+        Map<String, Object> chatReply = ai.chat("Soham", "Soham", 2026, 12, "Where did I overspend?", List.of());
+        String reply = (String) chatReply.get("reply");
+        assertTrue(reply.contains("Food"), "Expected Food overspend summary, got: " + reply);
+        assertEquals("Local Smart Mode", chatReply.get("provider"));
     }
 
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
