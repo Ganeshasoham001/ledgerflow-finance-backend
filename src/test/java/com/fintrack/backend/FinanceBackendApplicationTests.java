@@ -285,6 +285,57 @@ class FinanceBackendApplicationTests {
         assertTrue(fullSummary.contains("Active Months: 2"), fullSummary);
     }
 
+    @Test
+    void aiServiceAutoDetectsMonthsComparisonsYearsAndAllTime() {
+        FinanceTransactionRepository txRepo = Mockito.mock(FinanceTransactionRepository.class);
+        FinanceCategoryRepository catRepo = Mockito.mock(FinanceCategoryRepository.class);
+        FinanceMonthlyBudgetRepository budgetRepo = Mockito.mock(FinanceMonthlyBudgetRepository.class);
+
+        FinanceCategory food = mkCat(2L, "Soham", "Food", "4000", true);
+        FinanceTransaction novTx = mkTx(1L, "Soham", 2L, "Food", "3500", LocalDate.of(2026, 11, 10));
+        FinanceTransaction decTx = mkTx(2L, "Soham", 2L, "Food", "1200", LocalDate.of(2026, 12, 10));
+
+        when(catRepo.findByOwnerUsernameOrderBySortOrderAscNameAsc("Soham")).thenReturn(List.of(food));
+        when(txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc("Soham")).thenReturn(List.of(decTx, novTx));
+        when(txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(any(), any(), any()))
+            .thenAnswer(inv -> {
+                LocalDate s = inv.getArgument(1);
+                LocalDate e = inv.getArgument(2);
+                return List.of(decTx, novTx).stream()
+                    .filter(t -> !t.getTxDate().isBefore(s) && !t.getTxDate().isAfter(e))
+                    .toList();
+            });
+        when(budgetRepo.findByOwnerUsernameAndBudgetYearAndBudgetMonth(any(), anyInt(), anyInt())).thenReturn(List.of());
+        when(budgetRepo.findByOwnerUsernameAndBudgetYear(any(), anyInt())).thenReturn(List.of());
+
+        FinanceAnalyticsService analytics = new FinanceAnalyticsService(txRepo, catRepo, budgetRepo);
+        FinanceAiService ai = new FinanceAiService(analytics, txRepo, catRepo, "", "", "", "", "", "", "", 35);
+
+        Map<String, Object> nov = ai.chat("Soham", "Soham", 2026, 12, "How was November?", List.of(), "MONTH");
+        assertEquals(true, nov.get("autoDetected"));
+        assertEquals("Auto-loaded: November 2026", nov.get("detectedScope"));
+        assertTrue(((String) nov.get("reply")).contains("₹3,500"), nov.toString());
+
+        Map<String, Object> last = ai.chat("Soham", "Soham", 2026, 12, "Show last month summary", List.of(), "MONTH");
+        assertEquals("Auto-loaded: November 2026", last.get("detectedScope"));
+
+        Map<String, Object> cmp = ai.chat("Soham", "Soham", 2026, 12, "compare Nov vs Dec", List.of(), "MONTH");
+        assertEquals("Auto-loaded: Nov 2026 vs Dec 2026", cmp.get("detectedScope"));
+        assertTrue(((String) cmp.get("reply")).contains("Food"), cmp.toString());
+        assertTrue(((String) cmp.get("reply")).contains("₹3,500"), cmp.toString());
+
+        Map<String, Object> all = ai.chat("Soham", "Soham", 2026, 12, "all time spending", List.of(), "MONTH");
+        assertEquals("Auto-loaded: Full Ledger (All Time)", all.get("detectedScope"));
+        assertTrue(((String) all.get("reply")).contains("₹4,700"), all.toString());
+
+        Map<String, Object> yr = ai.chat("Soham", "Soham", 2026, 12, "entire 2025 summary", List.of(), "MONTH");
+        assertEquals("Auto-loaded: Year 2025", yr.get("detectedScope"));
+
+        Map<String, Object> mayVerb = ai.chat("Soham", "Soham", 2026, 12, "How may I reduce spending?", List.of(), "MONTH");
+        assertEquals(false, mayVerb.get("autoDetected"));
+        assertEquals("December 2026", mayVerb.get("detectedScope"));
+    }
+
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
         FinanceCategory c = new FinanceCategory();
         c.setId(id);

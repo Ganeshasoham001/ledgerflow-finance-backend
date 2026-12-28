@@ -156,26 +156,28 @@ public class FinanceAiService {
             throw new IllegalArgumentException("Please enter a question.");
         }
 
-        boolean fullLedger = "ALL".equalsIgnoreCase(safeTrim(dataScope));
+        boolean explicitFullLedger = "ALL".equalsIgnoreCase(safeTrim(dataScope));
         LocalDate today = LocalDate.now(IST);
-        YearMonth ym = YearMonth.of(year, month);
-        YearMonth prevYm = ym.minusMonths(1);
+        YearMonth selectedYm = YearMonth.of(year, month);
         boolean allOwners = ownerScope == null || ownerScope.isBlank() || "ALL".equalsIgnoreCase(ownerScope.trim());
+
+        DetectedPeriod detected = detectRequestedPeriod(cleanMsg, selectedYm, explicitFullLedger);
+        String scopeTag = detected.autoDetected() ? "Auto-loaded: " + detected.label() : detected.label();
 
         List<ProviderConfig> providers = resolveProviders();
         boolean quotaAvailable = getQuotaUsed(actorName) < dailyLimitPerUser;
         String fallbackReason = null;
 
-        if (fullLedger) {
+        if ("ALL".equals(detected.mode())) {
             List<FinanceTransaction> allTxs = allOwners
                 ? txRepo.findAllByOrderByTxDateDescIdDesc()
                 : txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc(ownerScope.trim());
 
             if (!providers.isEmpty() && quotaAvailable) {
-                String contextJson = buildFullLedgerContextJson(ownerScope, today, allTxs);
+                String contextJson = buildFullLedgerContextJson(ownerScope, today, allTxs, "FULL_LEDGER_ALL_TIME");
                 String systemPrompt =
                     "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
-                    "The user selected FULL LEDGER (All Time) scope. Answer ONLY using the verified JSON rollup below across all months and years. " +
+                    "Scope: FULL LEDGER (All Time). Answer ONLY using the verified JSON rollup below across all months and years. " +
                     "Never invent transactions or totals. Respect exact requested counts (e.g. top 10). Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
                 List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
 
@@ -184,7 +186,7 @@ public class FinanceAiService {
                         String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
                         if (!isBlank(reply)) {
                             incrementQuota(actorName);
-                            return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null);
+                            return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null, scopeTag, detected.autoDetected());
                         }
                     } catch (Exception ex) {
                         fallbackReason = provider.name() + " unavailable (" + shortMsg(ex) + ")";
@@ -195,13 +197,89 @@ public class FinanceAiService {
             }
 
             String localReply = answerFullLedgerWithLocalSmartEngine(cleanMsg, ownerScope, today, allTxs, history);
-            return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason);
+            return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason, scopeTag, detected.autoDetected());
         }
 
-        Map<String, Object> monthly = analyticsService.getMonthlyAnalytics(ownerScope, year, month);
+        if ("YEAR".equals(detected.mode())) {
+            int y = detected.targetYear();
+            LocalDate ys = LocalDate.of(y, 1, 1);
+            LocalDate ye = LocalDate.of(y, 12, 31);
+            List<FinanceTransaction> yearTxs = allOwners
+                ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ys, ye)
+                : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ys, ye);
+
+            if (!providers.isEmpty() && quotaAvailable) {
+                String contextJson = buildFullLedgerContextJson(ownerScope, today, yearTxs, "YEAR_" + y);
+                String systemPrompt =
+                    "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
+                    "Scope: Entire year " + y + ". Answer ONLY using the verified JSON rollup below. " +
+                    "Never invent transactions or totals. Respect exact requested counts. Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
+                List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
+
+                for (ProviderConfig provider : providers) {
+                    try {
+                        String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
+                        if (!isBlank(reply)) {
+                            incrementQuota(actorName);
+                            return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null, scopeTag, detected.autoDetected());
+                        }
+                    } catch (Exception ex) {
+                        fallbackReason = provider.name() + " unavailable (" + shortMsg(ex) + ")";
+                    }
+                }
+            } else if (!providers.isEmpty()) {
+                fallbackReason = "Daily AI quota reached (" + dailyLimitPerUser + "/" + dailyLimitPerUser + ")";
+            }
+
+            String localReply = answerFullLedgerWithLocalSmartEngine(cleanMsg, ownerScope, today, yearTxs, history);
+            return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason, scopeTag, detected.autoDetected());
+        }
+
+        if ("COMPARE".equals(detected.mode())) {
+            YearMonth ymA = detected.primaryYm();
+            YearMonth ymB = detected.secondaryYm();
+            Map<String, Object> mA = analyticsService.getMonthlyAnalytics(ownerScope, ymA.getYear(), ymA.getMonthValue());
+            Map<String, Object> mB = analyticsService.getMonthlyAnalytics(ownerScope, ymB.getYear(), ymB.getMonthValue());
+            List<FinanceTransaction> txA = allOwners
+                ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ymA.atDay(1), ymA.atEndOfMonth())
+                : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ymA.atDay(1), ymA.atEndOfMonth());
+            List<FinanceTransaction> txB = allOwners
+                ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ymB.atDay(1), ymB.atEndOfMonth())
+                : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ymB.atDay(1), ymB.atEndOfMonth());
+
+            if (!providers.isEmpty() && quotaAvailable) {
+                String contextJson = buildCompareContextJson(ownerScope, today, mA, txA, mB, txB);
+                String systemPrompt =
+                    "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
+                    "Scope: Comparison of " + detected.label() + ". Answer ONLY using the verified JSON data below. " +
+                    "Never invent transactions or totals. Highlight exact ₹ differences and category shifts with crisp bullets.\n\nFINANCE_DATA:\n" + contextJson;
+                List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
+
+                for (ProviderConfig provider : providers) {
+                    try {
+                        String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
+                        if (!isBlank(reply)) {
+                            incrementQuota(actorName);
+                            return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null, scopeTag, detected.autoDetected());
+                        }
+                    } catch (Exception ex) {
+                        fallbackReason = provider.name() + " unavailable (" + shortMsg(ex) + ")";
+                    }
+                }
+            } else if (!providers.isEmpty()) {
+                fallbackReason = "Daily AI quota reached (" + dailyLimitPerUser + "/" + dailyLimitPerUser + ")";
+            }
+
+            String localReply = answerComparisonWithLocalSmartEngine(ownerScope, mA, txA, mB, txB);
+            return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason, scopeTag, detected.autoDetected());
+        }
+
+        YearMonth ym = detected.primaryYm();
+        YearMonth prevYm = ym.minusMonths(1);
+        Map<String, Object> monthly = analyticsService.getMonthlyAnalytics(ownerScope, ym.getYear(), ym.getMonthValue());
         Map<String, Object> prevMonthly = analyticsService.getMonthlyAnalytics(ownerScope, prevYm.getYear(), prevYm.getMonthValue());
         Map<String, Object> daily = analyticsService.getDailyAnalytics(ownerScope, today);
-        Map<String, Object> yearly = analyticsService.getYearlyAnalytics(ownerScope, year);
+        Map<String, Object> yearly = analyticsService.getYearlyAnalytics(ownerScope, ym.getYear());
 
         List<FinanceTransaction> monthTxs = allOwners
             ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ym.atDay(1), ym.atEndOfMonth())
@@ -212,7 +290,7 @@ public class FinanceAiService {
             String contextJson = buildAnonymizedContextJson(ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, llmRecentTxs);
             String systemPrompt =
                 "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
-                "Answer ONLY using the verified JSON data below. Never invent transactions or totals. " +
+                "Scope: " + detected.label() + ". Answer ONLY using the verified JSON data below. Never invent transactions or totals. " +
                 "Respect exact requested counts (e.g. if user asks for top 10, return all 10). " +
                 "If asked to modify data directly, explain that changes require user confirmation in Smart Entry or the ledger form. " +
                 "Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
@@ -224,7 +302,7 @@ public class FinanceAiService {
                     String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
                     if (!isBlank(reply)) {
                         incrementQuota(actorName);
-                        return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null);
+                        return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null, scopeTag, detected.autoDetected());
                     }
                 } catch (Exception ex) {
                     fallbackReason = provider.name() + " unavailable (" + shortMsg(ex) + ")";
@@ -235,7 +313,7 @@ public class FinanceAiService {
         }
 
         String localReply = answerWithLocalSmartEngine(cleanMsg, ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, history);
-        return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason);
+        return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason, scopeTag, detected.autoDetected());
     }
 
     private List<Map<String, String>> buildPromptMessages(String systemPrompt, List<Map<String, String>> history, String cleanMsg) {
@@ -1006,7 +1084,192 @@ public class FinanceAiService {
         return toJsonSafe(payload);
     }
 
-    private String buildFullLedgerContextJson(String ownerScope, LocalDate today, List<FinanceTransaction> allTxs) {
+    record DetectedPeriod(String mode, YearMonth primaryYm, YearMonth secondaryYm, Integer targetYear, String label, boolean autoDetected) {}
+
+    private static final Pattern YEAR_PATTERN = Pattern.compile("\\b(202[0-9]|203[0-5])\\b");
+    private static final Pattern MONTH_MENTION_PATTERN = Pattern.compile(
+        "\\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    DetectedPeriod detectRequestedPeriod(String rawMessage, YearMonth selectedYm, boolean explicitFullLedger) {
+        String msg = safeTrim(rawMessage);
+        String q = msg.toLowerCase(Locale.ROOT);
+
+        // 1. Explicit "all time" / "full ledger" phrase overrides even when UI toggle is on This Month
+        boolean mentionsAllTime = q.matches(".*\\b(all time|all-time|full ledger|entire history|overall|ever|across all months|all months|lifetime)\\b.*");
+        if (mentionsAllTime) {
+            return new DetectedPeriod("ALL", selectedYm, null, null, "Full Ledger (All Time)", !explicitFullLedger);
+        }
+
+        // 2. Detect explicit year (e.g. 2025, 2026)
+        Integer explicitYear = null;
+        Matcher ym = YEAR_PATTERN.matcher(msg);
+        if (ym.find()) {
+            explicitYear = Integer.parseInt(ym.group(1));
+        }
+
+        // 3. Detect explicit month mentions (guarding lowercase English verb "may")
+        List<Integer> monthsFound = new ArrayList<>();
+        Matcher mm = MONTH_MENTION_PATTERN.matcher(msg);
+        while (mm.find()) {
+            String token = mm.group(1);
+            if ("may".equals(token)) {
+                boolean hasDateCue = q.matches(".*\\b(in|for|of|during|compare|vs|and|from|to|month)\\s+may\\b.*") ||
+                    q.matches(".*\\bmay\\s+(20\\d{2}|vs|and|expense|expenses|spend|spending|budget|report|total|entries)\\b.*");
+                if (!hasDateCue) continue;
+            }
+            int mNum = monthNum(token);
+            if (mNum > 0 && !monthsFound.contains(mNum)) {
+                monthsFound.add(mNum);
+            }
+        }
+
+        boolean mentionsLastMonth = q.matches(".*\\b(last month|previous month|prev month)\\b.*");
+        boolean mentionsThisMonth = q.matches(".*\\b(this month|current month)\\b.*");
+
+        if (monthsFound.size() >= 2) {
+            int y = explicitYear != null ? explicitYear : selectedYm.getYear();
+            YearMonth a = YearMonth.of(y, monthsFound.get(0));
+            YearMonth b = YearMonth.of(y, monthsFound.get(1));
+            String lbl = shortYmLabel(a) + " vs " + shortYmLabel(b);
+            return new DetectedPeriod("COMPARE", a, b, null, lbl, true);
+        }
+
+        if (monthsFound.size() == 1) {
+            int y = explicitYear != null ? explicitYear : selectedYm.getYear();
+            YearMonth target = YearMonth.of(y, monthsFound.get(0));
+            if (mentionsLastMonth && !target.equals(selectedYm.minusMonths(1))) {
+                YearMonth prev = selectedYm.minusMonths(1);
+                return new DetectedPeriod("COMPARE", prev, target, null, shortYmLabel(prev) + " vs " + shortYmLabel(target), true);
+            }
+            if (mentionsThisMonth && !target.equals(selectedYm)) {
+                return new DetectedPeriod("COMPARE", target, selectedYm, null, shortYmLabel(target) + " vs " + shortYmLabel(selectedYm), true);
+            }
+            boolean changed = explicitFullLedger || !target.equals(selectedYm);
+            return new DetectedPeriod("MONTH", target, null, null, fullYmLabel(target), changed);
+        }
+
+        if (mentionsLastMonth) {
+            YearMonth prev = selectedYm.minusMonths(1);
+            if (mentionsThisMonth) {
+                return new DetectedPeriod("COMPARE", prev, selectedYm, null, shortYmLabel(prev) + " vs " + shortYmLabel(selectedYm), true);
+            }
+            return new DetectedPeriod("MONTH", prev, null, null, fullYmLabel(prev), true);
+        }
+
+        // 4. Detect whole-year queries (e.g. "entire 2026", "year 2025", "annual")
+        boolean mentionsWholeYear = q.matches(".*\\b(entire year|whole year|full year|this year|annual|yearly|all of 20\\d{2})\\b.*") ||
+            (explicitYear != null && !mentionsThisMonth);
+        if (mentionsWholeYear) {
+            int y = explicitYear != null ? explicitYear : selectedYm.getYear();
+            return new DetectedPeriod("YEAR", selectedYm, null, y, "Year " + y, true);
+        }
+
+        // 5. Fallback to explicit UI toggle
+        if (explicitFullLedger) {
+            return new DetectedPeriod("ALL", selectedYm, null, null, "Full Ledger (All Time)", false);
+        }
+        return new DetectedPeriod("MONTH", selectedYm, null, null, fullYmLabel(selectedYm), false);
+    }
+
+    private static String shortYmLabel(YearMonth ym) {
+        return ym.getMonth().getDisplayName(TextStyle.SHORT, Locale.ENGLISH) + " " + ym.getYear();
+    }
+
+    private static String fullYmLabel(YearMonth ym) {
+        return ym.getMonth().getDisplayName(TextStyle.FULL, Locale.ENGLISH) + " " + ym.getYear();
+    }
+
+    @SuppressWarnings("unchecked")
+    private String buildCompareContextJson(
+            String ownerScope,
+            LocalDate today,
+            Map<String, Object> mA,
+            List<FinanceTransaction> txA,
+            Map<String, Object> mB,
+            List<FinanceTransaction> txB) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("todayIST", today.toString());
+        payload.put("scope", "COMPARE_TWO_MONTHS");
+        payload.put("activeScope", isAllOwners(ownerScope) ? "Combined Household" : ownerScope);
+        payload.put("monthA", compactMonthSnapshot(mA, txA));
+        payload.put("monthB", compactMonthSnapshot(mB, txB));
+        return toJsonSafe(payload);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> compactMonthSnapshot(Map<String, Object> monthly, List<FinanceTransaction> txs) {
+        Map<String, Object> snap = new LinkedHashMap<>();
+        snap.put("label", monthly.get("monthName") + " " + monthly.get("year"));
+        snap.put("budget", monthly.get("totalBudget"));
+        snap.put("expense", monthly.get("totalExpense"));
+        snap.put("income", monthly.get("totalIncome"));
+        snap.put("savings", monthly.get("totalSavings"));
+        snap.put("txCount", monthly.get("txCount"));
+        List<Map<String, Object>> cats = (List<Map<String, Object>>) monthly.getOrDefault("categories", List.of());
+        snap.put("categories", cats.stream()
+            .filter(c -> "EXPENSE".equals(c.get("type")))
+            .map(c -> c.get("name") + "=" + c.get("actual") + "(bgt=" + c.get("budget") + ")")
+            .toList());
+        List<DaySpendSummary> peak = computeTopSpendingDays(
+            txs.stream().filter(t -> "EXPENSE".equalsIgnoreCase(t.getType())).toList(), 3);
+        snap.put("peakDays", peak.stream().map(d -> d.date() + ":" + d.total() + "(" + d.topCategory() + ")").toList());
+        snap.put("topEntries", txs.stream()
+            .filter(t -> "EXPENSE".equalsIgnoreCase(t.getType()))
+            .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
+            .limit(8)
+            .map(t -> t.getTxDate() + "|" + t.getCategoryName() + "|" + t.getAmount() + "|" + (t.getDescription() != null ? t.getDescription().replace("|", " ") : ""))
+            .toList());
+        return snap;
+    }
+
+    @SuppressWarnings("unchecked")
+    private String answerComparisonWithLocalSmartEngine(
+            String ownerScope,
+            Map<String, Object> mA,
+            List<FinanceTransaction> txA,
+            Map<String, Object> mB,
+            List<FinanceTransaction> txB) {
+        String scopeLabel = isAllOwners(ownerScope) ? "Combined Household" : ownerScope + "'s Ledger";
+        String lblA = mA.get("monthName") + " " + mA.get("year");
+        String lblB = mB.get("monthName") + " " + mB.get("year");
+        BigDecimal expA = toDecimalOrZero(mA.get("totalExpense"));
+        BigDecimal expB = toDecimalOrZero(mB.get("totalExpense"));
+        BigDecimal diff = expB.subtract(expA);
+        String dir = diff.compareTo(BigDecimal.ZERO) > 0 ? "higher" : (diff.compareTo(BigDecimal.ZERO) < 0 ? "lower" : "same");
+
+        StringBuilder sb = new StringBuilder(String.format(
+            "Comparison: %s vs %s (%s)\n• %s: %s (%s entries)\n• %s: %s (%s entries)\n• Difference: %s is %s %s than %s.\n\nCategory shifts:",
+            lblA, lblB, scopeLabel,
+            lblA, inr(expA), mA.get("txCount"),
+            lblB, inr(expB), mB.get("txCount"),
+            lblB, inr(diff.abs()), dir, lblA
+        ));
+
+        Map<String, BigDecimal> catA = new LinkedHashMap<>();
+        Map<String, BigDecimal> catB = new LinkedHashMap<>();
+        ((List<Map<String, Object>>) mA.getOrDefault("categories", List.of())).stream()
+            .filter(c -> "EXPENSE".equals(c.get("type")))
+            .forEach(c -> catA.put(Objects.toString(c.get("name"), "Other"), toDecimalOrZero(c.get("actual"))));
+        ((List<Map<String, Object>>) mB.getOrDefault("categories", List.of())).stream()
+            .filter(c -> "EXPENSE".equals(c.get("type")))
+            .forEach(c -> catB.put(Objects.toString(c.get("name"), "Other"), toDecimalOrZero(c.get("actual"))));
+
+        Set<String> allCatNames = new LinkedHashSet<>();
+        allCatNames.addAll(catA.keySet());
+        allCatNames.addAll(catB.keySet());
+        for (String name : allCatNames) {
+            BigDecimal a = catA.getOrDefault(name, BigDecimal.ZERO);
+            BigDecimal b = catB.getOrDefault(name, BigDecimal.ZERO);
+            if (a.compareTo(BigDecimal.ZERO) == 0 && b.compareTo(BigDecimal.ZERO) == 0) continue;
+            BigDecimal d = b.subtract(a);
+            sb.append(String.format("\n• %s: %s → %s (%s%s)", name, inr(a), inr(b), d.compareTo(BigDecimal.ZERO) >= 0 ? "+" : "-", inr(d.abs())));
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildFullLedgerContextJson(String ownerScope, LocalDate today, List<FinanceTransaction> allTxs, String scopeName) {
         BigDecimal totalExp = BigDecimal.ZERO;
         BigDecimal totalInc = BigDecimal.ZERO;
         BigDecimal totalSav = BigDecimal.ZERO;
@@ -1097,7 +1360,7 @@ public class FinanceAiService {
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("todayIST", today.toString());
-        payload.put("scope", "FULL_LEDGER_ALL_TIME");
+        payload.put("scope", scopeName);
         payload.put("activeScope", isAllOwners(ownerScope) ? "Combined Household" : ownerScope);
         payload.put("dateRange", (minDate != null ? minDate + " to " + maxDate : "No entries") + " (" + allTxs.size() + " total entries)");
         payload.put("allTimeTotals", Map.of(
@@ -1274,13 +1537,15 @@ public class FinanceAiService {
     }
 
     private Map<String, Object> chatResponse(
-            String reply, String provider, String model, boolean usedCloudAi, String actorName, String fallbackNote) {
+            String reply, String provider, String model, boolean usedCloudAi, String actorName, String fallbackNote, String detectedScope, boolean autoDetected) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("reply", reply);
         out.put("provider", provider);
         out.put("model", model);
         out.put("usedCloudAi", usedCloudAi);
         out.put("remainingToday", Math.max(0, dailyLimitPerUser - getQuotaUsed(actorName)));
+        out.put("detectedScope", detectedScope);
+        out.put("autoDetected", autoDetected);
         if (fallbackNote != null) {
             out.put("notice", fallbackNote);
         }
