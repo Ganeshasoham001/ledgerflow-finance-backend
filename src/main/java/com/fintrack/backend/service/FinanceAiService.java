@@ -158,7 +158,7 @@ public class FinanceAiService {
         List<FinanceTransaction> monthTxs = allOwners
             ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ym.atDay(1), ym.atEndOfMonth())
             : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ym.atDay(1), ym.atEndOfMonth());
-        List<FinanceTransaction> llmRecentTxs = monthTxs.stream().limit(80).toList();
+        List<FinanceTransaction> llmRecentTxs = monthTxs.stream().limit(55).toList();
 
         List<ProviderConfig> providers = resolveProviders();
         boolean quotaAvailable = getQuotaUsed(actorName) < dailyLimitPerUser;
@@ -190,7 +190,7 @@ public class FinanceAiService {
 
             for (ProviderConfig provider : providers) {
                 try {
-                    String reply = invokeChatCompletion(provider, messages, 0.2, 850);
+                    String reply = invokeChatCompletion(provider, messages, 0.2, 1600);
                     if (!isBlank(reply)) {
                         incrementQuota(actorName);
                         return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null);
@@ -237,7 +237,7 @@ public class FinanceAiService {
 
             for (ProviderConfig provider : providers) {
                 try {
-                    String raw = invokeChatCompletion(provider, messages, 0.0, 260);
+                    String raw = invokeChatCompletion(provider, messages, 0.0, 700);
                     Map<String, Object> parsed = tryMapParsedJson(raw, ownCats, fallbackDate);
                     if (parsed != null) {
                         incrementQuota(actorName);
@@ -270,13 +270,22 @@ public class FinanceAiService {
         body.put("model", provider.model());
         body.put("messages", messages);
         body.put("temperature", temperature);
-        body.put("max_tokens", maxTokens);
+        if ("Groq".equals(provider.name())) {
+            body.put("max_completion_tokens", maxTokens);
+            if (provider.model().contains("gpt-oss")) {
+                body.put("reasoning_effort", "low");
+            }
+        } else {
+            body.put("max_tokens", maxTokens);
+        }
 
         String jsonBody = mapper.writeValueAsString(body);
         HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
             .uri(URI.create(provider.endpoint()))
-            .timeout(Duration.ofSeconds(18))
+            .timeout(Duration.ofSeconds(22))
             .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("User-Agent", "LedgerFlow-Finance-Tracker/1.0")
             .POST(HttpRequest.BodyPublishers.ofString(jsonBody));
 
         if (!isBlank(provider.apiKey())) {
@@ -285,15 +294,34 @@ public class FinanceAiService {
 
         HttpResponse<String> resp = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IllegalStateException("HTTP " + resp.statusCode());
+            throw new IllegalStateException("HTTP " + resp.statusCode() + extractUpstreamError(resp.body()));
         }
 
         JsonNode root = mapper.readTree(resp.body());
-        JsonNode contentNode = root.path("choices").path(0).path("message").path("content");
+        JsonNode choice = root.path("choices").path(0);
+        JsonNode contentNode = choice.path("message").path("content");
         if (contentNode.isMissingNode() || contentNode.isNull()) {
             throw new IllegalStateException("Empty completion response");
         }
-        return extractText(contentNode);
+        String text = extractText(contentNode);
+        if (isBlank(text)) {
+            String finish = choice.path("finish_reason").asString("");
+            throw new IllegalStateException("Blank reply" + (finish.isEmpty() ? "" : " (finish=" + finish + ")"));
+        }
+        return text;
+    }
+
+    private String extractUpstreamError(String rawBody) {
+        if (isBlank(rawBody)) return "";
+        try {
+            JsonNode errMsg = mapper.readTree(rawBody).path("error").path("message");
+            String txt = errMsg.isMissingNode() || errMsg.isNull() ? "" : extractText(errMsg).trim();
+            if (txt.isEmpty()) return "";
+            if (txt.length() > 110) txt = txt.substring(0, 110);
+            return ": " + txt;
+        } catch (Exception ignored) {
+            return "";
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -894,16 +922,38 @@ public class FinanceAiService {
         yearOverview.put("annualSavings", yearly.get("annualSavings"));
         yearOverview.put("highestMonth", yearly.get("highestMonth"));
         yearOverview.put("highestMonthAmount", yearly.get("highestMonthAmount"));
-        yearOverview.put("monthlyTrend", yearly.get("monthlyTrend"));
+        List<Map<String, Object>> trend = (List<Map<String, Object>>) yearly.getOrDefault("monthlyTrend", List.of());
+        yearOverview.put("activeMonths", trend.stream()
+            .filter(m -> toDecimalOrZero(m.get("expense")).compareTo(BigDecimal.ZERO) > 0 || toDecimalOrZero(m.get("income")).compareTo(BigDecimal.ZERO) > 0)
+            .map(m -> String.format("%s:exp=%s,inc=%s,bgt=%s", m.get("label"), m.get("expense"), m.get("income"), m.get("budget")))
+            .toList());
         payload.put("yearOverview", yearOverview);
-        payload.put("recentEntries", recentTxs.stream().map(t -> Map.of(
-            "date", t.getTxDate().toString(),
-            "desc", t.getDescription() != null ? t.getDescription() : "",
-            "cat", t.getCategoryName() != null ? t.getCategoryName() : "Other",
-            "type", t.getType() != null ? t.getType() : "EXPENSE",
-            "amt", t.getAmount(),
-            "mode", t.getPaymentMethod() != null ? t.getPaymentMethod() : "UPI"
-        )).toList());
+
+        // Precompute each category's peak spending day from ALL month entries so LLM math is exact
+        Map<String, List<FinanceTransaction>> expByCat = new LinkedHashMap<>();
+        for (FinanceTransaction t : allMonthTxs) {
+            if (!"EXPENSE".equalsIgnoreCase(t.getType())) continue;
+            String cn = t.getCategoryName() != null ? t.getCategoryName() : "Other";
+            expByCat.computeIfAbsent(cn, k -> new ArrayList<>()).add(t);
+        }
+        Map<String, String> peakByCat = new LinkedHashMap<>();
+        expByCat.forEach((cn, list) -> {
+            List<DaySpendSummary> p = computeTopSpendingDays(list, 1);
+            if (!p.isEmpty()) {
+                DaySpendSummary d = p.get(0);
+                peakByCat.put(cn, d.date() + "(" + dayName(d.date()) + "):" + d.total() + "/" + d.count() + "tx");
+            }
+        });
+        payload.put("peakDayByCategory", peakByCat);
+        payload.put("entriesFormat", "date|cat|amt|type|mode|desc");
+        payload.put("recentEntries", recentTxs.stream().map(t ->
+            t.getTxDate() + "|" +
+            (t.getCategoryName() != null ? t.getCategoryName() : "Other") + "|" +
+            t.getAmount() + "|" +
+            (t.getType() != null ? t.getType() : "EXPENSE") + "|" +
+            (t.getPaymentMethod() != null ? t.getPaymentMethod() : "UPI") + "|" +
+            (t.getDescription() != null ? t.getDescription().replace("|", " ") : "")
+        ).toList());
         return toJsonSafe(payload);
     }
 
