@@ -347,6 +347,56 @@ class FinanceBackendApplicationTests {
         assertEquals("December 2026", mayVerb.get("detectedScope"));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void aiServiceParsesMultipleEntriesAndPreservesSingleEntryCommas() {
+        FinanceTransactionRepository txRepo = Mockito.mock(FinanceTransactionRepository.class);
+        FinanceCategoryRepository catRepo = Mockito.mock(FinanceCategoryRepository.class);
+        FinanceMonthlyBudgetRepository budgetRepo = Mockito.mock(FinanceMonthlyBudgetRepository.class);
+
+        FinanceCategory autoCat = mkCat(1L, "Soham", "Auto", "1800", true);
+        FinanceCategory foodCat = mkCat(2L, "Soham", "Food", "4000", true);
+        FinanceCategory flatCat = mkCat(3L, "Soham", "Flat", "2500", true);
+
+        when(catRepo.findByOwnerUsernameAndActiveTrueOrderBySortOrderAscNameAsc("Soham"))
+            .thenReturn(List.of(autoCat, foodCat, flatCat));
+
+        FinanceAnalyticsService analytics = new FinanceAnalyticsService(txRepo, catRepo, budgetRepo);
+        FinanceAiService ai = new FinanceAiService(analytics, txRepo, catRepo, "", "", "", "", "", "", "", 35);
+
+        Map<String, Object> multi = ai.parseEntry(
+            "Soham",
+            "today I spend 100 ruppes using cash on auto for office jouney, spend 60 ruppes today for dinner using cash",
+            "2026-12-28"
+        );
+        assertEquals(2, multi.get("itemCount"), multi.toString());
+        assertEquals(new BigDecimal("100.00"), multi.get("amount"));
+        List<Map<String, Object>> items = (List<Map<String, Object>>) multi.get("items");
+        assertEquals(2, items.size());
+
+        assertEquals(new BigDecimal("100.00"), items.get(0).get("amount"));
+        assertEquals("Auto", items.get(0).get("categoryName"));
+        assertEquals("CASH", items.get(0).get("paymentMethod"));
+        assertFalse(items.get(0).get("description").toString().toLowerCase().contains("ruppe"), items.get(0).toString());
+
+        assertEquals(new BigDecimal("60.00"), items.get(1).get("amount"));
+        assertEquals("Food", items.get(1).get("categoryName"));
+        assertEquals("CASH", items.get(1).get("paymentMethod"));
+        assertFalse(items.get(1).get("description").toString().toLowerCase().contains("ruppe"), items.get(1).toString());
+
+        Map<String, Object> sharedDateMulti = ai.parseEntry("Soham", "100 auto cash and 60 dinner upi yesterday", "2026-12-28");
+        assertEquals(2, sharedDateMulti.get("itemCount"), sharedDateMulti.toString());
+        List<Map<String, Object>> yItems = (List<Map<String, Object>>) sharedDateMulti.get("items");
+        assertEquals(yItems.get(0).get("txDate"), yItems.get(1).get("txDate"));
+        assertEquals("CASH", yItems.get(0).get("paymentMethod"));
+        assertEquals("UPI", yItems.get(1).get("paymentMethod"));
+
+        Map<String, Object> singleComma = ai.parseEntry("Soham", "1,200 grocery and snacks via card", "2026-12-28");
+        assertEquals(1, singleComma.get("itemCount"), singleComma.toString());
+        assertEquals(new BigDecimal("1200.00"), singleComma.get("amount"));
+        assertEquals("CARD", singleComma.get("paymentMethod"));
+    }
+
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
         FinanceCategory c = new FinanceCategory();
         c.setId(id);

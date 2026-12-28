@@ -355,9 +355,11 @@ public class FinanceAiService {
                 .map(c -> Map.<String, Object>of("id", c.getId(), "name", c.getName(), "type", c.getType()))
                 .toList();
             String systemPrompt =
-                "Extract one financial transaction from the user's text and return ONLY raw JSON (no markdown fences) with keys: " +
-                "{\"description\":string,\"amount\":number,\"type\":\"EXPENSE\"|\"INCOME\"|\"SAVINGS\",\"categoryName\":string," +
-                "\"paymentMethod\":\"UPI\"|\"CASH\"|\"CARD\"|\"BANK_TRANSFER\"|\"WALLET\",\"txDate\":\"YYYY-MM-DD\",\"notes\":string}. " +
+                "Extract ALL financial transactions from the user's text (there may be 1 or multiple items separated by commas, newlines, 'and', etc.). " +
+                "Return ONLY raw JSON (no markdown fences) with shape: " +
+                "{\"items\":[{\"description\":string,\"amount\":number,\"type\":\"EXPENSE\"|\"INCOME\"|\"SAVINGS\",\"categoryName\":string," +
+                "\"paymentMethod\":\"UPI\"|\"CASH\"|\"CARD\"|\"BANK_TRANSFER\"|\"WALLET\",\"txDate\":\"YYYY-MM-DD\",\"notes\":string}]}. " +
+                "Never drop or merge separate priced items into one entry. Fix obvious spelling typos in description. " +
                 "Today (IST) is " + LocalDate.now(IST) + ". Default date is " + fallbackDate + ". " +
                 "Pick categoryName from the user's own categories list below whenever possible:\n" + toJsonSafe(catCatalog);
 
@@ -368,15 +370,11 @@ public class FinanceAiService {
 
             for (ProviderConfig provider : providers) {
                 try {
-                    String raw = invokeChatCompletion(provider, messages, 0.0, 700);
-                    Map<String, Object> parsed = tryMapParsedJson(raw, ownCats, fallbackDate);
-                    if (parsed != null) {
+                    String raw = invokeChatCompletion(provider, messages, 0.0, 1200);
+                    List<Map<String, Object>> items = tryMapParsedItemsJson(raw, ownCats, fallbackDate);
+                    if (items != null && !items.isEmpty()) {
                         incrementQuota(actorName);
-                        parsed.put("provider", provider.name());
-                        parsed.put("model", provider.model());
-                        parsed.put("usedCloudAi", true);
-                        parsed.put("confidence", "high");
-                        return parsed;
+                        return buildMultiParseResponse(items, provider.name(), provider.model(), true, "high");
                     }
                 } catch (Exception ignored) {
                     // Fall through to next provider or deterministic parser.
@@ -384,11 +382,31 @@ public class FinanceAiService {
             }
         }
 
-        Map<String, Object> fallback = parseEntryDeterministically(cleanText, ownCats, fallbackDate);
-        fallback.put("provider", "Local Smart Mode");
-        fallback.put("model", "deterministic-nl-parser");
-        fallback.put("usedCloudAi", false);
-        return fallback;
+        List<Map<String, Object>> fallbackItems = parseEntriesDeterministically(cleanText, ownCats, fallbackDate);
+        boolean anyMissingAmt = fallbackItems.stream().anyMatch(m -> m.get("amount") == null);
+        return buildMultiParseResponse(fallbackItems, "Local Smart Mode", "deterministic-nl-parser", false, anyMissingAmt ? "low" : "medium");
+    }
+
+    private Map<String, Object> buildMultiParseResponse(
+            List<Map<String, Object>> items, String provider, String model, boolean usedCloudAi, String confidence) {
+        Map<String, Object> primary = items.get(0);
+        Map<String, Object> out = new LinkedHashMap<>();
+        // Keep top-level fields from item #1 for backwards compatibility with inline Smart fill
+        out.put("description", primary.get("description"));
+        out.put("amount", primary.get("amount"));
+        out.put("type", primary.get("type"));
+        out.put("categoryId", primary.get("categoryId"));
+        out.put("categoryName", primary.get("categoryName"));
+        out.put("paymentMethod", primary.get("paymentMethod"));
+        out.put("txDate", primary.get("txDate"));
+        out.put("notes", primary.get("notes"));
+        out.put("items", items);
+        out.put("itemCount", items.size());
+        out.put("provider", provider);
+        out.put("model", model);
+        out.put("usedCloudAi", usedCloudAi);
+        out.put("confidence", confidence);
+        return out;
     }
 
     private String invokeChatCompletion(
@@ -455,44 +473,175 @@ public class FinanceAiService {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> tryMapParsedJson(String raw, List<FinanceCategory> ownCats, LocalDate fallbackDate) {
+    private List<Map<String, Object>> tryMapParsedItemsJson(String raw, List<FinanceCategory> ownCats, LocalDate fallbackDate) {
         if (isBlank(raw)) return null;
-        String cleaned = raw.trim();
+        String cleaned = raw.trim()
+            .replaceAll("(?s)^```(?:json)?\\s*", "")
+            .replaceAll("(?s)\\s*```$", "")
+            .trim();
+
         int firstBrace = cleaned.indexOf('{');
-        int lastBrace = cleaned.lastIndexOf('}');
-        if (firstBrace < 0 || lastBrace <= firstBrace) return null;
-        cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+        int firstBracket = cleaned.indexOf('[');
+        String jsonSlice = null;
+        if (firstBracket >= 0 && (firstBrace < 0 || firstBracket < firstBrace)) {
+            int lastBracket = cleaned.lastIndexOf(']');
+            if (lastBracket > firstBracket) jsonSlice = cleaned.substring(firstBracket, lastBracket + 1);
+        } else if (firstBrace >= 0) {
+            int lastBrace = cleaned.lastIndexOf('}');
+            if (lastBrace > firstBrace) jsonSlice = cleaned.substring(firstBrace, lastBrace + 1);
+        }
+        if (jsonSlice == null) return null;
 
         try {
-            Map<String, Object> map = mapper.readValue(cleaned, Map.class);
-            BigDecimal amount = toDecimal(map.get("amount"));
-            if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) return null;
-
-            String type = normalizeTxType(Objects.toString(map.get("type"), "EXPENSE"));
-            String requestedCat = safeTrim(Objects.toString(map.get("categoryName"), ""));
-            FinanceCategory matchedCat = findBestCategory(requestedCat, "", type, ownCats);
-
-            String desc = safeTrim(Objects.toString(map.get("description"), ""));
-            if (desc.isEmpty()) desc = matchedCat != null ? matchedCat.getName() : "Expense";
-
-            String pm = normalizePaymentMethod(Objects.toString(map.get("paymentMethod"), "UPI"));
-            LocalDate date = parseSafeIsoDate(Objects.toString(map.get("txDate"), ""), fallbackDate);
-            String notes = safeTrim(Objects.toString(map.get("notes"), ""));
-
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("description", desc);
-            out.put("amount", amount.setScale(2, RoundingMode.HALF_UP));
-            out.put("type", matchedCat != null ? matchedCat.getType() : type);
-            out.put("categoryId", matchedCat != null ? matchedCat.getId() : null);
-            out.put("categoryName", matchedCat != null ? matchedCat.getName() : (requestedCat.isEmpty() ? "Other" : requestedCat));
-            out.put("paymentMethod", pm);
-            out.put("txDate", date.toString());
-            out.put("notes", notes.isEmpty() ? null : notes);
-            return out;
+            JsonNode root = mapper.readTree(jsonSlice);
+            List<Map<String, Object>> items = new ArrayList<>();
+            if (root.isArray()) {
+                for (JsonNode el : root) {
+                    Map<String, Object> mapped = mapSingleJsonNode(el, ownCats, fallbackDate);
+                    if (mapped != null) items.add(mapped);
+                }
+            } else if (root.isObject() && root.has("items") && root.get("items").isArray()) {
+                for (JsonNode el : root.get("items")) {
+                    Map<String, Object> mapped = mapSingleJsonNode(el, ownCats, fallbackDate);
+                    if (mapped != null) items.add(mapped);
+                }
+            } else if (root.isObject()) {
+                Map<String, Object> mapped = mapSingleJsonNode(root, ownCats, fallbackDate);
+                if (mapped != null) items.add(mapped);
+            }
+            return items.isEmpty() ? null : items;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private Map<String, Object> mapSingleJsonNode(JsonNode node, List<FinanceCategory> ownCats, LocalDate fallbackDate) {
+        if (node == null || !node.isObject()) return null;
+        JsonNode amtNode = node.get("amount");
+        BigDecimal amount = (amtNode == null || amtNode.isNull()) ? null : toDecimal(amtNode.isNumber() ? amtNode.decimalValue() : amtNode.asString(""));
+        if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) return null;
+
+        String rawType = node.hasNonNull("type") ? node.get("type").asString("EXPENSE") : "EXPENSE";
+        String type = normalizeTxType(rawType);
+        String requestedCat = safeTrim(node.hasNonNull("categoryName") ? node.get("categoryName").asString("") : "");
+        String rawDesc = safeTrim(node.hasNonNull("description") ? node.get("description").asString("") : "");
+        FinanceCategory matchedCat = findBestCategory(requestedCat, rawDesc, type, ownCats);
+
+        String desc = rawDesc.isEmpty() ? (matchedCat != null ? matchedCat.getName() : "Expense") : rawDesc;
+        String pm = normalizePaymentMethod(node.hasNonNull("paymentMethod") ? node.get("paymentMethod").asString("UPI") : "UPI");
+        LocalDate date = parseSafeIsoDate(node.hasNonNull("txDate") ? node.get("txDate").asString("") : "", fallbackDate);
+        String notes = safeTrim(node.hasNonNull("notes") ? node.get("notes").asString("") : "");
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("description", desc);
+        out.put("amount", amount.setScale(2, RoundingMode.HALF_UP));
+        out.put("type", matchedCat != null ? matchedCat.getType() : type);
+        out.put("categoryId", matchedCat != null ? matchedCat.getId() : null);
+        out.put("categoryName", matchedCat != null ? matchedCat.getName() : (requestedCat.isEmpty() ? "Other" : requestedCat));
+        out.put("paymentMethod", pm);
+        out.put("txDate", date.toString());
+        out.put("notes", notes.isEmpty() ? null : notes);
+        return out;
+    }
+
+    List<Map<String, Object>> parseEntriesDeterministically(String rawText, List<FinanceCategory> ownCats, LocalDate fallbackDate) {
+        List<String> segments = splitMultiEntrySegments(rawText);
+        if (segments.size() <= 1) {
+            return List.of(parseEntryDeterministically(rawText, ownCats, fallbackDate));
+        }
+
+        // Detect a unique explicit date across segments so e.g. "100 auto cash, 60 dinner cash yesterday" applies to all
+        LocalDate sharedDate = fallbackDate;
+        List<LocalDate> explicitDates = new ArrayList<>();
+        for (String seg : segments) {
+            LocalDate d = detectExplicitDate(seg, fallbackDate);
+            if (d != null) explicitDates.add(d);
+        }
+        if (explicitDates.size() == 1) {
+            sharedDate = explicitDates.get(0);
+        }
+
+        List<Map<String, Object>> out = new ArrayList<>();
+        LocalDate runningDate = sharedDate;
+        for (String seg : segments) {
+            LocalDate segExplicit = detectExplicitDate(seg, fallbackDate);
+            LocalDate effectiveFallback = segExplicit != null ? segExplicit : runningDate;
+            Map<String, Object> parsed = parseEntryDeterministically(seg, ownCats, effectiveFallback);
+            if (parsed.get("amount") != null) {
+                if (segExplicit != null && explicitDates.size() > 1) {
+                    runningDate = segExplicit;
+                }
+                out.add(parsed);
+            }
+        }
+        return out.isEmpty() ? List.of(parseEntryDeterministically(rawText, ownCats, fallbackDate)) : out;
+    }
+
+    private List<String> splitMultiEntrySegments(String rawText) {
+        String[] rough = rawText.split("(?i)(?:(?<!\\d),(?!\\d)|,(?!\\d)|;|\\r?\\n|\\s+(?:and|also|plus|then)\\s+|\\s+&\\s+)");
+        if (rough.length <= 1) return List.of(rawText);
+
+        List<String> cleaned = new ArrayList<>();
+        for (String part : rough) {
+            String t = part.trim();
+            if (!t.isEmpty()) cleaned.add(t);
+        }
+
+        long amtSegments = cleaned.stream().filter(this::segmentHasAmount).count();
+        if (amtSegments < 2) return List.of(rawText);
+
+        // Merge orphan fragments without an amount back into an adjacent priced segment
+        List<String> merged = new ArrayList<>();
+        String pendingPrefix = "";
+        for (String seg : cleaned) {
+            if (segmentHasAmount(seg)) {
+                merged.add(pendingPrefix.isEmpty() ? seg : pendingPrefix + " " + seg);
+                pendingPrefix = "";
+            } else if (!merged.isEmpty()) {
+                int last = merged.size() - 1;
+                merged.set(last, merged.get(last) + " and " + seg);
+            } else {
+                pendingPrefix = pendingPrefix.isEmpty() ? seg : pendingPrefix + " " + seg;
+            }
+        }
+        if (!pendingPrefix.isEmpty() && !merged.isEmpty()) {
+            merged.set(0, pendingPrefix + " " + merged.get(0));
+        }
+        return merged.size() >= 2 ? merged : List.of(rawText);
+    }
+
+    private boolean segmentHasAmount(String seg) {
+        String stripped = ISO_DATE_PATTERN.matcher(seg).replaceAll(" ");
+        stripped = DAY_MONTH_PATTERN.matcher(stripped).replaceAll(" ");
+        stripped = SLASH_DATE_PATTERN.matcher(stripped).replaceAll(" ");
+        stripped = DAYS_AGO_PATTERN.matcher(stripped).replaceAll(" ");
+        return AMOUNT_PATTERN.matcher(stripped).find();
+    }
+
+    private LocalDate detectExplicitDate(String text, LocalDate fallbackDate) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        Matcher isoM = ISO_DATE_PATTERN.matcher(text);
+        if (isoM.find()) return parseSafeIsoDate(isoM.group(1), fallbackDate);
+        Matcher dmM = DAY_MONTH_PATTERN.matcher(text);
+        if (dmM.find()) {
+            int day = Integer.parseInt(dmM.group(1));
+            int month = monthNum(dmM.group(2));
+            if (month > 0 && day >= 1 && day <= 31) return safeDate(fallbackDate.getYear(), month, day, fallbackDate);
+        }
+        Matcher slM = SLASH_DATE_PATTERN.matcher(text);
+        if (slM.find()) {
+            int d = Integer.parseInt(slM.group(1));
+            int m = Integer.parseInt(slM.group(2));
+            int y = slM.group(3) != null ? Integer.parseInt(slM.group(3)) : fallbackDate.getYear();
+            if (y < 100) y += 2000;
+            if (m >= 1 && m <= 12 && d >= 1 && d <= 31) return safeDate(y, m, d, fallbackDate);
+        }
+        Matcher agoM = DAYS_AGO_PATTERN.matcher(text);
+        if (agoM.find()) return LocalDate.now(IST).minusDays(Integer.parseInt(agoM.group(1)));
+        if (lower.contains("day before yesterday")) return LocalDate.now(IST).minusDays(2);
+        if (lower.contains("yesterday")) return LocalDate.now(IST).minusDays(1);
+        if (lower.contains("today")) return LocalDate.now(IST);
+        return null;
     }
 
     Map<String, Object> parseEntryDeterministically(String rawText, List<FinanceCategory> ownCats, LocalDate fallbackDate) {
@@ -582,7 +731,7 @@ public class FinanceAiService {
 
         // 5. Build clean description
         String desc = working
-            .replaceAll("(?i)\\b(paid|spent|bought|ordered|received|got|credited|added|logged|for|on|via|by|using|with|through|inr|rs\\.?|rupees|upi|gpay|google pay|phonepe|paytm|bhim|cash|card|credit|debit|bank transfer|bank|neft|imps|rtgs|netbanking|wallet)\\b", " ")
+            .replaceAll("(?i)\\b(i|paid|spend|spent|bought|ordered|received|got|credited|added|logged|for|on|via|by|using|with|through|inr|rs\\.?|rupees?|ruppes?|bucks|upi|gpay|google pay|phonepe|paytm|bhim|cash|card|credit|debit|bank transfer|bank|neft|imps|rtgs|netbanking|wallet)\\b", " ")
             .replaceAll("[₹,;]+", " ")
             .replaceAll("\\s+", " ")
             .trim();
