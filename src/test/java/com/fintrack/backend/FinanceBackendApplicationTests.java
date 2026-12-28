@@ -283,6 +283,17 @@ class FinanceBackendApplicationTests {
         assertTrue(fullSummary.contains("Full Ledger Summary"), fullSummary);
         assertTrue(fullSummary.contains("₹5,500"), fullSummary);
         assertTrue(fullSummary.contains("Active Months: 2"), fullSummary);
+
+        // Verify Food per-month peak accurately picks November (3500) instead of December total
+        String foodMonthPeak = (String) ai.chat("Soham", "Soham", 2026, 12,
+            "In which month I spend most on Food category among months", List.of(), "ALL").get("reply");
+        assertTrue(foodMonthPeak.contains("Highest month: November 2026"), foodMonthPeak);
+        assertTrue(foodMonthPeak.contains("₹3,500"), foodMonthPeak);
+
+        String ctxJson = ai.buildFullLedgerContextJson("Soham", LocalDate.of(2026, 12, 28), allTimeTxs, "FULL_LEDGER_ALL_TIME");
+        assertTrue(ctxJson.contains("\"categoryByMonth\""), ctxJson);
+        assertTrue(ctxJson.contains("HIGHEST_MONTH=2026-11(November 2026):3500"), ctxJson);
+        assertTrue(ctxJson.contains("\"byMonthTotalAllCategories\""), ctxJson);
     }
 
     @Test

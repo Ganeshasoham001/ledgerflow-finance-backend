@@ -177,8 +177,10 @@ public class FinanceAiService {
                 String contextJson = buildFullLedgerContextJson(ownerScope, today, allTxs, "FULL_LEDGER_ALL_TIME");
                 String systemPrompt =
                     "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
-                    "Scope: FULL LEDGER (All Time). Answer ONLY using the verified JSON rollup below across all months and years. " +
-                    "Never invent transactions or totals. Respect exact requested counts (e.g. top 10). Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
+                    "Scope: FULL LEDGER (All Time). Answer ONLY using the verified JSON data below. " +
+                    "CRITICAL: NEVER substitute total monthly spend (byMonthTotalAllCategories) for a single category's spend! " +
+                    "When asked which month had the highest spend for a specific category (e.g. Food), ALWAYS read categoryByMonth[categoryName] and report the exact month breakdown and precomputed peak. " +
+                    "If the exact data needed is missing, say so instead of guessing. Respect exact requested counts. Plain text bullets with ₹ formatting — no ** markdown asterisks.\n\nFINANCE_DATA:\n" + contextJson;
                 List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
 
                 for (ProviderConfig provider : providers) {
@@ -212,8 +214,10 @@ public class FinanceAiService {
                 String contextJson = buildFullLedgerContextJson(ownerScope, today, yearTxs, "YEAR_" + y);
                 String systemPrompt =
                     "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
-                    "Scope: Entire year " + y + ". Answer ONLY using the verified JSON rollup below. " +
-                    "Never invent transactions or totals. Respect exact requested counts. Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
+                    "Scope: Entire year " + y + ". Answer ONLY using the verified JSON data below. " +
+                    "CRITICAL: NEVER substitute total monthly spend (byMonthTotalAllCategories) for a single category's spend! " +
+                    "When asked about a specific category by month, ALWAYS read categoryByMonth[categoryName]. " +
+                    "Never invent transactions or totals. Respect exact requested counts. Plain text bullets with ₹ formatting — no ** markdown asterisks.\n\nFINANCE_DATA:\n" + contextJson;
                 List<Map<String, String>> messages = buildPromptMessages(systemPrompt, history, cleanMsg);
 
                 for (ProviderConfig provider : providers) {
@@ -1269,7 +1273,7 @@ public class FinanceAiService {
         return sb.toString().trim();
     }
 
-    private String buildFullLedgerContextJson(String ownerScope, LocalDate today, List<FinanceTransaction> allTxs, String scopeName) {
+    public String buildFullLedgerContextJson(String ownerScope, LocalDate today, List<FinanceTransaction> allTxs, String scopeName) {
         BigDecimal totalExp = BigDecimal.ZERO;
         BigDecimal totalInc = BigDecimal.ZERO;
         BigDecimal totalSav = BigDecimal.ZERO;
@@ -1372,10 +1376,37 @@ public class FinanceAiService {
         payload.put("byYear", byYear.entrySet().stream()
             .map(e -> e.getKey() + ":exp=" + e.getValue()[0] + ",inc=" + e.getValue()[1] + ",sav=" + e.getValue()[2] + ",tx=" + e.getValue()[3].intValue())
             .toList());
-        payload.put("byMonth", byMonth.entrySet().stream()
-            .map(e -> e.getKey() + ":exp=" + e.getValue()[0] + ",inc=" + e.getValue()[1] + ",sav=" + e.getValue()[2] + ",tx=" + e.getValue()[3].intValue())
+        Map<String, String> categoryByMonth = new LinkedHashMap<>();
+        normCat.entrySet().stream()
+            .sorted((a, b) -> {
+                BigDecimal sa = a.getValue().stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+                BigDecimal sb = b.getValue().stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+                return sb.compareTo(sa);
+            })
+            .forEach(e -> {
+                Map<YearMonth, BigDecimal> perM = new TreeMap<>();
+                for (FinanceTransaction t : e.getValue()) {
+                    if (t.getTxDate() == null) continue;
+                    YearMonth ym = YearMonth.from(t.getTxDate());
+                    perM.put(ym, perM.getOrDefault(ym, BigDecimal.ZERO).add(t.getAmount()));
+                }
+                Map.Entry<YearMonth, BigDecimal> peak = perM.entrySet().stream()
+                    .max(Map.Entry.comparingByValue())
+                    .orElse(null);
+                String monthlyList = String.join(", ", perM.entrySet().stream()
+                    .map(me -> me.getKey() + ":" + me.getValue())
+                    .toList());
+                if (peak != null) {
+                    monthlyList += " | HIGHEST_MONTH=" + peak.getKey() + "(" + peak.getKey().getMonth().getDisplayName(TextStyle.FULL, Locale.ENGLISH) + " " + peak.getKey().getYear() + "):" + peak.getValue();
+                }
+                categoryByMonth.put(catDisplay.get(e.getKey()), monthlyList);
+            });
+
+        payload.put("byMonthTotalAllCategories", byMonth.entrySet().stream()
+            .map(e -> e.getKey() + ":allCatExp=" + e.getValue()[0] + ",inc=" + e.getValue()[1] + ",sav=" + e.getValue()[2] + ",tx=" + e.getValue()[3].intValue())
             .toList());
-        payload.put("byCategory", catLines);
+        payload.put("byCategoryAllTime", catLines);
+        payload.put("categoryByMonth", categoryByMonth);
         payload.put("paymentSplit", paymentSplit);
         payload.put("peakSpendingDays", topDays.stream().map(d -> d.date() + "(" + dayName(d.date()) + "):" + d.total() + "/" + d.count() + "tx/top=" + d.topCategory()).toList());
         payload.put("topExpenses", topExpenses);
@@ -1435,14 +1466,33 @@ public class FinanceAiService {
             }
         }
 
-        // Category-specific lookup across all time
+        // Category-specific lookup across all time (including exact per-month breakdown & highest month)
         for (String key : expByNormCat.keySet()) {
             if (Pattern.compile("\\b" + Pattern.quote(key) + "\\b").matcher(qRaw).find()) {
                 List<FinanceTransaction> catList = expByNormCat.get(key);
                 BigDecimal sum = catList.stream().map(FinanceTransaction::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+                Map<YearMonth, BigDecimal> perMonth = new TreeMap<>();
+                for (FinanceTransaction ct : catList) {
+                    if (ct.getTxDate() == null) continue;
+                    YearMonth ym = YearMonth.from(ct.getTxDate());
+                    perMonth.put(ym, perMonth.getOrDefault(ym, BigDecimal.ZERO).add(ct.getAmount()));
+                }
+                Map.Entry<YearMonth, BigDecimal> peakMonth = perMonth.entrySet().stream()
+                    .max(Map.Entry.comparingByValue())
+                    .orElse(null);
+
                 List<DaySpendSummary> peak = computeTopSpendingDays(catList, 3);
                 StringBuilder sb = new StringBuilder(String.format("%s — Full Ledger (%s)\n• Total Spent: %s across %d entries\n",
                     catDisplay.get(key), scopeLabel, inr(sum), catList.size()));
+                if (peakMonth != null) {
+                    sb.append(String.format("• Highest month: %s %d (%s)\n",
+                        peakMonth.getKey().getMonth().getDisplayName(TextStyle.FULL, Locale.ENGLISH),
+                        peakMonth.getKey().getYear(),
+                        inr(peakMonth.getValue())));
+                    sb.append("By month: ").append(String.join(", ", perMonth.entrySet().stream()
+                        .map(me -> me.getKey() + ": " + inr(me.getValue()))
+                        .toList())).append("\n");
+                }
                 sb.append("Peak spending day(s):\n");
                 for (int i = 0; i < peak.size(); i++) {
                     DaySpendSummary d = peak.get(i);
