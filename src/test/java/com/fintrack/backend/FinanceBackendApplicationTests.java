@@ -214,6 +214,64 @@ class FinanceBackendApplicationTests {
         assertEquals("Local Smart Mode", chatReply.get("provider"));
     }
 
+    @Test
+    void aiServiceHandlesTop10CompoundFollowUpAndAutoPeakDayQueries() {
+        FinanceTransactionRepository txRepo = Mockito.mock(FinanceTransactionRepository.class);
+        FinanceCategoryRepository catRepo = Mockito.mock(FinanceCategoryRepository.class);
+        FinanceMonthlyBudgetRepository budgetRepo = Mockito.mock(FinanceMonthlyBudgetRepository.class);
+
+        FinanceCategory autoCat = mkCat(1L, "Soham", "Auto", "1000", true);
+        FinanceCategory foodCat = mkCat(2L, "Soham", "Food", "4000", true);
+        FinanceCategory travelCat = mkCat(3L, "Soham", "Travel", "2000", true);
+
+        List<FinanceTransaction> decTxs = List.of(
+            mkTx(1L, "Soham", 2L, "Food", "1100", LocalDate.of(2026, 12, 24)),
+            mkTx(2L, "Soham", 3L, "Travel", "680", LocalDate.of(2026, 12, 19)),
+            mkTx(3L, "Soham", 2L, "Food", "502", LocalDate.of(2026, 12, 19)),
+            mkTx(4L, "Soham", 3L, "Travel", "500", LocalDate.of(2026, 12, 19)),
+            mkTx(5L, "Soham", 1L, "Auto", "120", LocalDate.of(2026, 12, 19)),
+            mkTx(6L, "Soham", 1L, "Auto", "180", LocalDate.of(2026, 12, 19)), // Peak Auto day: 300 total
+            mkTx(7L, "Soham", 1L, "Auto", "210", LocalDate.of(2026, 12, 5)),  // Single bigger ride, lower day sum
+            mkTx(8L, "Soham", 2L, "Food", "300", LocalDate.of(2026, 12, 10)),
+            mkTx(9L, "Soham", 2L, "Food", "250", LocalDate.of(2026, 12, 11)),
+            mkTx(10L, "Soham", 2L, "Food", "220", LocalDate.of(2026, 12, 12)),
+            mkTx(11L, "Soham", 2L, "Food", "190", LocalDate.of(2026, 12, 13)),
+            mkTx(12L, "Soham", 2L, "Food", "170", LocalDate.of(2026, 12, 14))
+        );
+
+        when(catRepo.findByOwnerUsernameOrderBySortOrderAscNameAsc("Soham"))
+            .thenReturn(List.of(autoCat, foodCat, travelCat));
+        when(txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(any(), any(), any()))
+            .thenReturn(decTxs);
+        when(txRepo.findByOwnerUsernameOrderByTxDateDescIdDesc("Soham"))
+            .thenReturn(decTxs);
+        when(budgetRepo.findByOwnerUsernameAndBudgetYearAndBudgetMonth(any(), anyInt(), anyInt()))
+            .thenReturn(List.of());
+        when(budgetRepo.findByOwnerUsernameAndBudgetYear(any(), anyInt()))
+            .thenReturn(List.of());
+
+        FinanceAnalyticsService analytics = new FinanceAnalyticsService(txRepo, catRepo, budgetRepo);
+        FinanceAiService ai = new FinanceAiService(analytics, txRepo, catRepo, "", "", "", "", "", "", "", 35);
+
+        String compound = (String) ai.chat("Soham", "Soham", 2026, 12,
+            "Give me days and catagory is spend high this month top 10 enties with date", List.of()).get("reply");
+        assertTrue(compound.contains("Peak Spending Days"), compound);
+        assertTrue(compound.contains("Top Categories"), compound);
+        assertTrue(compound.contains("Top 10 expenses"), compound);
+        assertTrue(compound.contains("10. "), compound);
+
+        String followUp = (String) ai.chat("Soham", "Soham", 2026, 12,
+            "I asked for top 10",
+            List.of(Map.of("role", "user", "content", "Give me top expenses this month"))).get("reply");
+        assertTrue(followUp.contains("Top 10 expenses"), followUp);
+
+        String autoPeak = (String) ai.chat("Soham", "Soham", 2026, 12,
+            "which day I spent more for Auto catogary with date", List.of()).get("reply");
+        assertTrue(autoPeak.contains("Peak spending day(s) for Auto"), autoPeak);
+        assertTrue(autoPeak.contains("2026-12-19"), "Should pick summed peak day 2026-12-19 (₹300), got: " + autoPeak);
+        assertTrue(autoPeak.contains("₹300"), autoPeak);
+    }
+
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
         FinanceCategory c = new FinanceCategory();
         c.setId(id);

@@ -155,22 +155,21 @@ public class FinanceAiService {
         Map<String, Object> yearly = analyticsService.getYearlyAnalytics(ownerScope, year);
 
         boolean allOwners = ownerScope == null || ownerScope.isBlank() || "ALL".equalsIgnoreCase(ownerScope.trim());
-        List<FinanceTransaction> recentTxs = (allOwners
+        List<FinanceTransaction> monthTxs = allOwners
             ? txRepo.findByTxDateBetweenOrderByTxDateDescIdDesc(ym.atDay(1), ym.atEndOfMonth())
-            : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ym.atDay(1), ym.atEndOfMonth()))
-            .stream()
-            .limit(40)
-            .toList();
+            : txRepo.findByOwnerUsernameAndTxDateBetweenOrderByTxDateDescIdDesc(ownerScope.trim(), ym.atDay(1), ym.atEndOfMonth());
+        List<FinanceTransaction> llmRecentTxs = monthTxs.stream().limit(80).toList();
 
         List<ProviderConfig> providers = resolveProviders();
         boolean quotaAvailable = getQuotaUsed(actorName) < dailyLimitPerUser;
         String fallbackReason = null;
 
         if (!providers.isEmpty() && quotaAvailable) {
-            String contextJson = buildAnonymizedContextJson(ownerScope, today, monthly, prevMonthly, daily, yearly, recentTxs);
+            String contextJson = buildAnonymizedContextJson(ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, llmRecentTxs);
             String systemPrompt =
                 "You are Ask LedgerFlow, a concise, accurate personal finance assistant for an Indian household tracker (currency INR ₹). " +
                 "Answer ONLY using the verified JSON data below. Never invent transactions or totals. " +
+                "Respect exact requested counts (e.g. if user asks for top 10, return all 10). " +
                 "If asked to modify data directly, explain that changes require user confirmation in Smart Entry or the ledger form. " +
                 "Use crisp bullet points with ₹ formatting.\n\nFINANCE_DATA:\n" + contextJson;
 
@@ -191,7 +190,7 @@ public class FinanceAiService {
 
             for (ProviderConfig provider : providers) {
                 try {
-                    String reply = invokeChatCompletion(provider, messages, 0.2, 650);
+                    String reply = invokeChatCompletion(provider, messages, 0.2, 850);
                     if (!isBlank(reply)) {
                         incrementQuota(actorName);
                         return chatResponse(reply.trim(), provider.name(), provider.model(), true, actorName, null);
@@ -204,7 +203,7 @@ public class FinanceAiService {
             fallbackReason = "Daily AI quota reached (" + dailyLimitPerUser + "/" + dailyLimitPerUser + ")";
         }
 
-        String localReply = answerWithLocalSmartEngine(cleanMsg, ownerScope, today, monthly, prevMonthly, daily, yearly, recentTxs);
+        String localReply = answerWithLocalSmartEngine(cleanMsg, ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, history);
         return chatResponse(localReply, "Local Smart Mode", "built-in-finance-engine", false, actorName, fallbackReason);
     }
 
@@ -450,6 +449,8 @@ public class FinanceAiService {
         return res;
     }
 
+    private record DaySpendSummary(LocalDate date, BigDecimal total, int count, String topCategory) {}
+
     @SuppressWarnings("unchecked")
     String answerWithLocalSmartEngine(
             String question,
@@ -459,9 +460,23 @@ public class FinanceAiService {
             Map<String, Object> prevMonthly,
             Map<String, Object> daily,
             Map<String, Object> yearly,
-            List<FinanceTransaction> recentTxs) {
+            List<FinanceTransaction> monthTxs) {
+        return answerWithLocalSmartEngine(question, ownerScope, today, monthly, prevMonthly, daily, yearly, monthTxs, List.of());
+    }
 
-        String q = question.toLowerCase(Locale.ROOT);
+    @SuppressWarnings("unchecked")
+    String answerWithLocalSmartEngine(
+            String question,
+            String ownerScope,
+            LocalDate today,
+            Map<String, Object> monthly,
+            Map<String, Object> prevMonthly,
+            Map<String, Object> daily,
+            Map<String, Object> yearly,
+            List<FinanceTransaction> monthTxs,
+            List<Map<String, String>> history) {
+
+        String qRaw = question.toLowerCase(Locale.ROOT);
         String scopeLabel = isAllOwners(ownerScope) ? "Combined Household" : ownerScope + "'s Ledger";
         String monthLabel = monthly.get("monthName") + " " + monthly.get("year");
         String prevLabel = prevMonthly.get("monthName") + " " + prevMonthly.get("year");
@@ -476,28 +491,73 @@ public class FinanceAiService {
         BigDecimal safeDaily = toDecimalOrZero(daily.get("dailySafeAllowance"));
         List<Map<String, Object>> cats = (List<Map<String, Object>>) monthly.getOrDefault("categories", List.of());
 
-        // Check if asking about a specific category name
-        Map<String, Object> matchedCat = cats.stream()
-            .filter(c -> {
-                String name = Objects.toString(c.get("name"), "").toLowerCase(Locale.ROOT);
-                return !name.isEmpty() && q.contains(name);
-            })
-            .findFirst()
-            .orElse(null);
+        // Follow-up context: e.g. "I asked for top 10" inherits prior user query intent
+        Integer requestedN = extractRequestedCount(qRaw);
+        boolean isShortFollowUp = requestedN != null && qRaw.length() <= 35 &&
+            qRaw.matches(".*\\b(asked|top|show|give|list|want|need|more|entries|enties)\\b.*");
+        String q = qRaw;
+        if (isShortFollowUp && history != null) {
+            for (int i = history.size() - 1; i >= 0; i--) {
+                Map<String, String> h = history.get(i);
+                if ("user".equalsIgnoreCase(h.get("role")) && !isBlank(h.get("content"))) {
+                    q = h.get("content").toLowerCase(Locale.ROOT) + " " + qRaw;
+                    break;
+                }
+            }
+        }
+        int topN = requestedN != null ? requestedN : 5;
 
-        if (matchedCat != null) {
-            BigDecimal actual = toDecimalOrZero(matchedCat.get("actual"));
-            BigDecimal budget = toDecimalOrZero(matchedCat.get("budget"));
-            BigDecimal diff = budget.subtract(actual);
-            return String.format(
-                "%s (%s · %s)\n• Spent: %s across %s entries (%s%% of monthly outflow)\n• Budget: %s (%s)\n• Tip: Ask \"compare vs last month\" or \"top expenses\" for more detail.",
-                matchedCat.get("name"), monthLabel, scopeLabel,
-                inr(actual), matchedCat.get("txCount"), matchedCat.get("sharePercent"),
-                inr(budget),
-                diff.compareTo(BigDecimal.ZERO) >= 0 ? inr(diff) + " remaining" : inr(diff.abs()) + " over budget"
-            );
+        boolean wantsPeakOrHigh = q.matches(".*\\b(high|highest|most|more|max|maximum|peak|biggest|largest|top)\\b.*");
+        boolean wantsDays = q.matches(".*\\b(day|days|date|dates|when|which day)\\b.*");
+        boolean wantsCategoryRank = q.matches(".*\\b(category|categories|catagory|catogary|catogry|catagories|cats)\\b.*");
+        boolean wantsEntries = q.matches(".*\\b(entries|enties|entrys|items|records|transactions|tx|expenses|expences|list|spend|spent)\\b.*") || requestedN != null;
+
+        // 1. Specific date lookup (e.g. "2026-12-19" or "19 Dec")
+        LocalDate specificDate = extractSpecificDate(qRaw, today);
+        if (specificDate != null && !wantsPeakOrHigh) {
+            List<FinanceTransaction> onDate = monthTxs.stream()
+                .filter(t -> specificDate.equals(t.getTxDate()))
+                .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
+                .toList();
+            if (onDate.isEmpty()) {
+                return String.format("No transactions found on %s (%s) in %s.", specificDate, dayName(specificDate), scopeLabel);
+            }
+            BigDecimal sumExp = onDate.stream()
+                .filter(t -> "EXPENSE".equalsIgnoreCase(t.getType()))
+                .map(FinanceTransaction::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+            StringBuilder sb = new StringBuilder(String.format("Entries on %s (%s · %s)\n• Expense Total: %s (%d entries)\n",
+                specificDate, dayName(specificDate), scopeLabel, inr(sumExp), onDate.size()));
+            for (int i = 0; i < Math.min(onDate.size(), 25); i++) {
+                FinanceTransaction t = onDate.get(i);
+                sb.append(String.format("%d. %s — %s (%s, %s)\n",
+                    i + 1, t.getDescription(), inr(t.getAmount()), t.getCategoryName(), t.getType()));
+            }
+            return sb.toString().trim();
         }
 
+        // 2. Category-specific queries (word-boundary match avoids "another" matching "Other")
+        Map<String, Object> matchedCat = findCategoryMentioned(q, cats);
+        if (matchedCat != null) {
+            return buildCategoryAnalysisReply(matchedCat, monthTxs, monthLabel, scopeLabel, wantsDays, wantsPeakOrHigh, wantsEntries || requestedN != null, requestedN != null, topN);
+        }
+
+        // 3. Compound "peak days + top categories + top N entries with date" query
+        if ((wantsDays && wantsPeakOrHigh) || (wantsPeakOrHigh && wantsCategoryRank) || (wantsPeakOrHigh && wantsEntries) || (requestedN != null && wantsEntries)) {
+            List<String> sections = new ArrayList<>();
+            if (wantsDays && wantsPeakOrHigh) {
+                sections.add(buildPeakDaysSection(monthTxs, monthLabel, scopeLabel, Math.min(Math.max(3, requestedN != null && !wantsEntries ? requestedN : 3), 10)));
+            }
+            if (wantsCategoryRank && wantsPeakOrHigh) {
+                sections.add(buildTopCategoriesSection(cats, monthLabel, Math.min(5, cats.size())));
+            }
+            if (wantsEntries || !wantsDays || requestedN != null) {
+                sections.add(buildTopEntriesSection(monthTxs, monthLabel, scopeLabel, topN, null));
+            }
+            return String.join("\n\n", sections);
+        }
+
+        // 4. Overspend check
         if (q.contains("overspend") || q.contains("over budget") || q.contains("exceeded")) {
             List<Map<String, Object>> over = cats.stream()
                 .filter(c -> "EXPENSE".equals(c.get("type")) && "OVER".equals(c.get("status")))
@@ -516,6 +576,7 @@ public class FinanceAiService {
             return sb.toString().trim();
         }
 
+        // 5. Month comparison
         if (q.contains("compare") || q.contains("last month") || q.contains("previous") || q.contains("vs")) {
             BigDecimal delta = totalExpense.subtract(prevExpense);
             String direction = delta.compareTo(BigDecimal.ZERO) > 0 ? "higher" : (delta.compareTo(BigDecimal.ZERO) < 0 ? "lower" : "identical");
@@ -528,6 +589,7 @@ public class FinanceAiService {
             );
         }
 
+        // 6. Daily pace / safe allowance / today
         if (q.contains("safe") || q.contains("daily") || q.contains("today")) {
             return String.format(
                 "Daily Pace (%s · %s)\n• Today (%s): %s spent across %s entries\n• Daily safe allowance: %s/day\n• Month remaining: %s\n• Projected month total: %s.",
@@ -539,22 +601,7 @@ public class FinanceAiService {
             );
         }
 
-        if (q.contains("top") || q.contains("largest") || q.contains("biggest") || q.contains("highest")) {
-            List<FinanceTransaction> top = recentTxs.stream()
-                .filter(t -> "EXPENSE".equalsIgnoreCase(t.getType()))
-                .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
-                .limit(5)
-                .toList();
-            if (top.isEmpty()) {
-                return "No expenses found in " + monthLabel + " for " + scopeLabel + ".";
-            }
-            StringBuilder sb = new StringBuilder(String.format("Top %d expenses in %s (%s):\n", top.size(), monthLabel, scopeLabel));
-            for (FinanceTransaction t : top) {
-                sb.append(String.format("• %s — %s (%s, %s)\n", t.getDescription(), inr(t.getAmount()), t.getCategoryName(), t.getTxDate()));
-            }
-            return sb.toString().trim();
-        }
-
+        // 7. Annual overview
         if (q.contains("year") || q.contains("annual")) {
             return String.format(
                 "%s Annual Overview (%s)\n• Annual Expense: %s\n• Annual Income: %s\n• Annual Savings: %s\n• Peak month: %s (%s)\n• Avg active month: %s.",
@@ -567,6 +614,7 @@ public class FinanceAiService {
             );
         }
 
+        // 8. Payment mode split
         if (q.contains("upi") || q.contains("cash") || q.contains("card") || q.contains("payment") || q.contains("mode")) {
             Map<String, BigDecimal> split = (Map<String, BigDecimal>) monthly.getOrDefault("paymentSplit", Map.of());
             if (split.isEmpty()) {
@@ -577,6 +625,7 @@ public class FinanceAiService {
             return sb.toString().trim();
         }
 
+        // 9. Cashflow / income / savings
         if (q.contains("income") || q.contains("saving") || q.contains("cashflow")) {
             return String.format(
                 "Cashflow Summary (%s · %s)\n• Income: %s\n• Expense: %s\n• Savings: %s\n• Net Cashflow: %s.",
@@ -585,7 +634,7 @@ public class FinanceAiService {
             );
         }
 
-        // Default executive monthly summary
+        // 10. Default executive monthly summary
         Map<String, Object> topCat = cats.stream()
             .filter(c -> "EXPENSE".equals(c.get("type")))
             .max(Comparator.comparing(c -> toDecimalOrZero(c.get("actual"))))
@@ -596,7 +645,7 @@ public class FinanceAiService {
             : "";
 
         return String.format(
-            "%s Summary (%s)\n• Spent: %s vs %s planned (%s%% used)\n• Variance: %s\n%s• Daily safe pace: %s/day\n• Income: %s | Savings: %s\nTip: Ask about a category (e.g. \"Food spend\"), \"overspend\", \"compare last month\", or \"top expenses\".",
+            "%s Summary (%s)\n• Spent: %s vs %s planned (%s%% used)\n• Variance: %s\n%s• Daily safe pace: %s/day\n• Income: %s | Savings: %s\nTip: Try \"top 10 expenses with date\", \"which day I spent most on Auto\", \"overspend\", or \"compare vs last month\".",
             monthLabel, scopeLabel,
             inr(totalExpense), inr(totalBudget), monthly.get("budgetUsedPercent"),
             variance.compareTo(BigDecimal.ZERO) >= 0 ? "+" + inr(variance) + " under budget" : inr(variance.abs()) + " over budget",
@@ -604,6 +653,190 @@ public class FinanceAiService {
             inr(safeDaily),
             inr(totalIncome), inr(totalSavings)
         );
+    }
+
+    private String buildCategoryAnalysisReply(
+            Map<String, Object> cat,
+            List<FinanceTransaction> monthTxs,
+            String monthLabel,
+            String scopeLabel,
+            boolean wantsDays,
+            boolean wantsPeak,
+            boolean wantsEntries,
+            boolean hasExplicitCount,
+            int topN) {
+
+        String catName = Objects.toString(cat.get("name"), "Category");
+        String catType = Objects.toString(cat.get("type"), "EXPENSE");
+        BigDecimal actual = toDecimalOrZero(cat.get("actual"));
+        BigDecimal budget = toDecimalOrZero(cat.get("budget"));
+        BigDecimal diff = budget.subtract(actual);
+
+        List<FinanceTransaction> catTxs = monthTxs.stream()
+            .filter(t -> catName.equalsIgnoreCase(t.getCategoryName()) && catType.equalsIgnoreCase(t.getType()))
+            .toList();
+
+        StringBuilder sb = new StringBuilder(String.format(
+            "%s %s (%s · %s)\n• Spent: %s across %d entries (%s%% of outflow)\n• Budget: %s (%s)",
+            cat.getOrDefault("icon", "📌"), catName, monthLabel, scopeLabel,
+            inr(actual), catTxs.size(), cat.get("sharePercent"),
+            inr(budget),
+            diff.compareTo(BigDecimal.ZERO) >= 0 ? inr(diff) + " remaining" : inr(diff.abs()) + " over budget"
+        ));
+
+        if (!catTxs.isEmpty() && (wantsDays || wantsPeak)) {
+            List<DaySpendSummary> peakDays = computeTopSpendingDays(catTxs, 3);
+            sb.append("\n\nPeak spending day(s) for ").append(catName).append(":\n");
+            for (int i = 0; i < peakDays.size(); i++) {
+                DaySpendSummary d = peakDays.get(i);
+                sb.append(String.format("%d. %s (%s) — %s across %d %s\n",
+                    i + 1, d.date(), dayName(d.date()), inr(d.total()), d.count(), d.count() == 1 ? "entry" : "entries"));
+            }
+            // Show breakdown on the #1 highest spending day for this category
+            LocalDate topDate = peakDays.get(0).date();
+            List<FinanceTransaction> onTopDay = catTxs.stream()
+                .filter(t -> topDate.equals(t.getTxDate()))
+                .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
+                .toList();
+            sb.append("Entries on ").append(topDate).append(": ");
+            sb.append(String.join(", ", onTopDay.stream()
+                .map(t -> String.format("%s (%s)", t.getDescription(), inr(t.getAmount())))
+                .toList()));
+        }
+
+        if (!catTxs.isEmpty() && (hasExplicitCount || (!wantsDays && wantsEntries))) {
+            sb.append("\n\n").append(buildTopEntriesSection(catTxs, monthLabel, scopeLabel, topN, catName));
+        }
+
+        return sb.toString().trim();
+    }
+
+    private String buildPeakDaysSection(List<FinanceTransaction> monthTxs, String monthLabel, String scopeLabel, int limit) {
+        List<FinanceTransaction> expenses = monthTxs.stream()
+            .filter(t -> "EXPENSE".equalsIgnoreCase(t.getType()))
+            .toList();
+        if (expenses.isEmpty()) {
+            return "No expense days recorded in " + monthLabel + ".";
+        }
+        List<DaySpendSummary> days = computeTopSpendingDays(expenses, limit);
+        StringBuilder sb = new StringBuilder(String.format("Peak Spending Days in %s (%s):\n", monthLabel, scopeLabel));
+        for (int i = 0; i < days.size(); i++) {
+            DaySpendSummary d = days.get(i);
+            sb.append(String.format("%d. %s (%s) — %s (%d entries · top: %s)\n",
+                i + 1, d.date(), dayName(d.date()), inr(d.total()), d.count(), d.topCategory()));
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildTopCategoriesSection(List<Map<String, Object>> cats, String monthLabel, int limit) {
+        List<Map<String, Object>> topCats = cats.stream()
+            .filter(c -> "EXPENSE".equals(c.get("type")) && toDecimalOrZero(c.get("actual")).compareTo(BigDecimal.ZERO) > 0)
+            .sorted((a, b) -> toDecimalOrZero(b.get("actual")).compareTo(toDecimalOrZero(a.get("actual"))))
+            .limit(limit)
+            .toList();
+        if (topCats.isEmpty()) {
+            return "No spending categories recorded in " + monthLabel + ".";
+        }
+        StringBuilder sb = new StringBuilder(String.format("Top Categories in %s:\n", monthLabel));
+        for (int i = 0; i < topCats.size(); i++) {
+            Map<String, Object> c = topCats.get(i);
+            sb.append(String.format("%d. %s %s — %s (%s%% · budget %s)\n",
+                i + 1, c.get("icon"), c.get("name"), inr(toDecimalOrZero(c.get("actual"))), c.get("sharePercent"), inr(toDecimalOrZero(c.get("budget")))));
+        }
+        return sb.toString().trim();
+    }
+
+    private String buildTopEntriesSection(
+            List<FinanceTransaction> txs, String monthLabel, String scopeLabel, int topN, String categoryLabel) {
+        List<FinanceTransaction> top = txs.stream()
+            .filter(t -> "EXPENSE".equalsIgnoreCase(t.getType()))
+            .sorted((a, b) -> b.getAmount().compareTo(a.getAmount()))
+            .limit(topN)
+            .toList();
+        if (top.isEmpty()) {
+            return "No expenses found in " + monthLabel + " for " + scopeLabel + ".";
+        }
+        String heading = categoryLabel != null
+            ? String.format("Top %d %s entries in %s:", top.size(), categoryLabel, monthLabel)
+            : String.format("Top %d expenses in %s (%s):", top.size(), monthLabel, scopeLabel);
+        StringBuilder sb = new StringBuilder(heading).append("\n");
+        for (int i = 0; i < top.size(); i++) {
+            FinanceTransaction t = top.get(i);
+            sb.append(String.format("%d. %s — %s (%s · %s)\n",
+                i + 1, t.getDescription(), inr(t.getAmount()), t.getCategoryName(), t.getTxDate()));
+        }
+        return sb.toString().trim();
+    }
+
+    private List<DaySpendSummary> computeTopSpendingDays(List<FinanceTransaction> txs, int limit) {
+        Map<LocalDate, List<FinanceTransaction>> byDay = new HashMap<>();
+        for (FinanceTransaction t : txs) {
+            if (t.getTxDate() == null) continue;
+            byDay.computeIfAbsent(t.getTxDate(), k -> new ArrayList<>()).add(t);
+        }
+        List<DaySpendSummary> list = new ArrayList<>();
+        for (Map.Entry<LocalDate, List<FinanceTransaction>> entry : byDay.entrySet()) {
+            List<FinanceTransaction> dayList = entry.getValue();
+            BigDecimal sum = dayList.stream()
+                .map(FinanceTransaction::getAmount)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+            Map<String, BigDecimal> catSum = new HashMap<>();
+            for (FinanceTransaction dt : dayList) {
+                String cn = dt.getCategoryName() != null ? dt.getCategoryName() : "Other";
+                catSum.put(cn, catSum.getOrDefault(cn, BigDecimal.ZERO).add(dt.getAmount()));
+            }
+            String topCat = catSum.entrySet().stream()
+                .max(Map.Entry.comparingByValue())
+                .map(Map.Entry::getKey)
+                .orElse("Other");
+            list.add(new DaySpendSummary(entry.getKey(), sum, dayList.size(), topCat));
+        }
+        return list.stream()
+            .sorted((a, b) -> b.total().compareTo(a.total()))
+            .limit(limit)
+            .toList();
+    }
+
+    private Integer extractRequestedCount(String q) {
+        Matcher m1 = Pattern.compile("\\b(?:top|first|last|for|show|give|list)\\s+(\\d{1,2})\\b").matcher(q);
+        if (m1.find()) {
+            int n = Integer.parseInt(m1.group(1));
+            if (n >= 1 && n <= 25) return n;
+        }
+        Matcher m2 = Pattern.compile("\\b(\\d{1,2})\\s+(?:entries|enties|entrys|items|records|transactions|expenses|expences|days)\\b").matcher(q);
+        if (m2.find()) {
+            int n = Integer.parseInt(m2.group(1));
+            if (n >= 1 && n <= 25) return n;
+        }
+        return null;
+    }
+
+    private LocalDate extractSpecificDate(String q, LocalDate fallback) {
+        Matcher isoM = ISO_DATE_PATTERN.matcher(q);
+        if (isoM.find()) return parseSafeIsoDate(isoM.group(1), fallback);
+        Matcher dmM = DAY_MONTH_PATTERN.matcher(q);
+        if (dmM.find()) {
+            int day = Integer.parseInt(dmM.group(1));
+            int month = monthNum(dmM.group(2));
+            if (month > 0 && day >= 1 && day <= 31) return safeDate(fallback.getYear(), month, day, fallback);
+        }
+        if (q.contains("yesterday")) return fallback.minusDays(1);
+        return null;
+    }
+
+    private Map<String, Object> findCategoryMentioned(String q, List<Map<String, Object>> cats) {
+        return cats.stream()
+            .filter(c -> {
+                String name = Objects.toString(c.get("name"), "").trim().toLowerCase(Locale.ROOT);
+                if (name.isEmpty()) return false;
+                return Pattern.compile("\\b" + Pattern.quote(name) + "\\b").matcher(q).find();
+            })
+            .max(Comparator.comparingInt(c -> Objects.toString(c.get("name"), "").length()))
+            .orElse(null);
+    }
+
+    private static String dayName(LocalDate d) {
+        return d.getDayOfWeek().getDisplayName(TextStyle.SHORT, Locale.ENGLISH);
     }
 
     @SuppressWarnings("unchecked")
@@ -614,11 +847,24 @@ public class FinanceAiService {
             Map<String, Object> prevMonthly,
             Map<String, Object> daily,
             Map<String, Object> yearly,
+            List<FinanceTransaction> allMonthTxs,
             List<FinanceTransaction> recentTxs) {
+
+        List<DaySpendSummary> peakDays = computeTopSpendingDays(
+            allMonthTxs.stream().filter(t -> "EXPENSE".equalsIgnoreCase(t.getType())).toList(),
+            5
+        );
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("todayIST", today.toString());
         payload.put("activeScope", isAllOwners(ownerScope) ? "Combined Household" : ownerScope);
+        payload.put("peakSpendingDays", peakDays.stream().map(d -> Map.of(
+            "date", d.date().toString(),
+            "day", dayName(d.date()),
+            "total", d.total(),
+            "count", d.count(),
+            "topCategory", d.topCategory()
+        )).toList());
         Map<String, Object> selectedMonth = new LinkedHashMap<>();
         selectedMonth.put("label", monthly.get("monthName") + " " + monthly.get("year"));
         selectedMonth.put("totalBudget", monthly.get("totalBudget"));
