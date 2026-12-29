@@ -17,6 +17,7 @@ import java.util.Optional;
 public class FinanceServerConfigService {
 
     private static final String DEFAULT_SERVER_1_URL = "https://ledgerflow-finance-backend.onrender.com/api";
+    private static final String DEFAULT_SERVER_2_URL = "https://ledgerflow-finance-backend-223y.onrender.com/api";
 
     private final FinanceServerConfigRepository repo;
     private final String defaultServer1Url;
@@ -26,7 +27,7 @@ public class FinanceServerConfigService {
     public FinanceServerConfigService(
             FinanceServerConfigRepository repo,
             @Value("${SERVER_1_URL:" + DEFAULT_SERVER_1_URL + "}") String defaultServer1Url,
-            @Value("${SERVER_2_URL:}") String defaultServer2Url) {
+            @Value("${SERVER_2_URL:" + DEFAULT_SERVER_2_URL + "}") String defaultServer2Url) {
         this.repo = repo;
         this.defaultServer1Url = normalizeApiUrlOrEmpty(defaultServer1Url);
         this.defaultServer2Url = normalizeApiUrlOrEmpty(defaultServer2Url);
