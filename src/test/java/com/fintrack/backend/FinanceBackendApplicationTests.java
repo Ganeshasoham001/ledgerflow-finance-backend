@@ -1,14 +1,17 @@
 package com.fintrack.backend;
 
 import com.fintrack.backend.model.FinanceCategory;
+import com.fintrack.backend.model.FinanceServerConfig;
 import com.fintrack.backend.model.FinanceTransaction;
 import com.fintrack.backend.repository.FinanceCategoryRepository;
 import com.fintrack.backend.repository.FinanceMonthlyBudgetRepository;
+import com.fintrack.backend.repository.FinanceServerConfigRepository;
 import com.fintrack.backend.repository.FinanceTransactionRepository;
 import com.fintrack.backend.security.AuthTokenService;
 import com.fintrack.backend.service.ExcelParserService;
 import com.fintrack.backend.service.FinanceAiService;
 import com.fintrack.backend.service.FinanceAnalyticsService;
+import com.fintrack.backend.service.FinanceServerConfigService;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
@@ -395,6 +398,44 @@ class FinanceBackendApplicationTests {
         assertEquals(1, singleComma.get("itemCount"), singleComma.toString());
         assertEquals(new BigDecimal("1200.00"), singleComma.get("amount"));
         assertEquals("CARD", singleComma.get("paymentMethod"));
+    }
+
+    @Test
+    void serverConfigEnforcesSingleActiveServerAndKeepAliveStandby() {
+        FinanceServerConfigRepository repo = Mockito.mock(FinanceServerConfigRepository.class);
+        FinanceServerConfig s1 = new FinanceServerConfig();
+        s1.setId(1L);
+        s1.setServerName("server 1");
+        s1.setUrl("https://ledgerflow-finance-backend.onrender.com/api");
+        s1.setIsActive("Y");
+
+        FinanceServerConfig s2 = new FinanceServerConfig();
+        s2.setId(2L);
+        s2.setServerName("server 2");
+        s2.setUrl("https://ledgerflow-server-2.onrender.com/api");
+        s2.setIsActive("N");
+
+        when(repo.findAllByOrderByIdAsc()).thenReturn(List.of(s1, s2));
+        when(repo.findById(2L)).thenReturn(java.util.Optional.of(s2));
+        when(repo.save(any(FinanceServerConfig.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        FinanceServerConfigService svc = new FinanceServerConfigService(
+            repo, "https://ledgerflow-finance-backend.onrender.com", ""
+        );
+
+        assertTrue(svc.shouldKeepAlive("https://ledgerflow-finance-backend.onrender.com"));
+        assertFalse(svc.shouldKeepAlive("https://ledgerflow-server-2.onrender.com"));
+
+        // Activate server 2 -> server 1 flips to 'N' and stops self-pinging
+        svc.activateServer(2L);
+        assertEquals("N", s1.getIsActive());
+        assertEquals("Y", s2.getIsActive());
+        assertFalse(svc.shouldKeepAlive("https://ledgerflow-finance-backend.onrender.com"));
+        assertTrue(svc.shouldKeepAlive("https://ledgerflow-server-2.onrender.com"));
+
+        // URL normalization adds /api and rejects non-https remote URLs
+        assertEquals("https://srv2.onrender.com/api", FinanceServerConfigService.validateAndNormalizeApiUrl("https://srv2.onrender.com/"));
+        assertThrows(IllegalArgumentException.class, () -> FinanceServerConfigService.validateAndNormalizeApiUrl("http://evil.example.com"));
     }
 
     private FinanceCategory mkCat(Long id, String owner, String name, String budget, boolean active) {
